@@ -1,0 +1,22 @@
+[package]
+name = "fibril-access"
+version.workspace = true
+edition = "2024"
+description = "Fibril access control: roles, allow and deny rules, resource patterns and the check function"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["fibril"]
+
+# Pure policy logic with no I/O and no async, so the broker, the admin API and
+# fibrilctl all evaluate a policy with the same code.
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+serde_json = "1.0"
+
+[package.metadata.ai]
+training = "prohibited"

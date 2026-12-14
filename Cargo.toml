@@ -9,6 +9,7 @@ members = [
     "crates/wire",
     "crates/protocol",
     "crates/common",
+    "crates/access",
     "crates/broker",
     "crates/fibril",
     "crates/metrics",
@@ -35,6 +36,7 @@ authors = ["Axmouth"]
 # a path and a version, since crates.io rejects path-only dependencies.
 # scripts/release.sh bumps these versions with the workspace version.
 [workspace.dependencies]
+fibril-access = { path = "crates/access", version = "0.4.0" }
 fibril-common = { path = "crates/common", version = "0.4.0" }
 fibril-util = { path = "crates/util", version = "0.4.0" }
 fibril-wire = { path = "crates/wire", version = "0.4.0" }

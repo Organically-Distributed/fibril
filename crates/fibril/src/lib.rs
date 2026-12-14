@@ -9,6 +9,7 @@ mod recovery_wake;
 pub mod initial_history_driver;
 pub mod queue_learner_driver;
 mod queue_checkpoint_driver;
+pub mod access_admin;
 
 use std::collections::BTreeMap;
 use std::num::ParseIntError;
@@ -230,6 +231,8 @@ pub enum FibrilServerError {
     MissingClusterSecret,
     #[error("user store: {0}")]
     UserStore(#[from] UserStoreError),
+    #[error("access policy store: {0}")]
+    AccessStore(#[from] fibril_broker::access_store::AccessStoreError),
     #[error(transparent)]
     TlsSetup(#[from] TlsSetupError),
 }
@@ -2099,6 +2102,9 @@ pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilSe
             .await
             .map_err(FibrilServerError::UserStore)?,
     );
+    let access_store = Arc::new(
+        fibril_broker::access_store::AccessPolicyManager::load_from_stroma_engine(&engine).await?,
+    );
 
     // TLS material is resolved before the coordinator starts so the raft
     // listener can serve the same certificate. In ganglion mode peers dial
@@ -2178,6 +2184,9 @@ pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilSe
         );
         spawn_ganglion_runtime_settings_sync(parts, runtime_settings.clone());
         parts.coordination.spawn_user_store_sync(user_store.clone());
+        parts
+            .coordination
+            .spawn_access_policy_sync(access_store.clone());
     }
 
     let ownership = queue_ownership_for_ganglion(ganglion_parts.as_ref());
@@ -2452,6 +2461,17 @@ pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilSe
         )),
         None => Arc::new(LocalUserAdmin::new(user_store.clone())),
     };
+    let access_admin: Arc<dyn fibril_admin::AccessAdmin> = match ganglion_parts.as_ref() {
+        Some(parts) => Arc::new(access_admin::GanglionAccessAdmin::new(
+            parts.coordination.clone(),
+            access_store.clone(),
+            user_store.clone(),
+        )),
+        None => Arc::new(access_admin::LocalAccessAdmin::new(
+            access_store.clone(),
+            user_store.clone(),
+        )),
+    };
 
     let admin = AdminServer::new(
         metrics.clone(),
@@ -2499,7 +2519,7 @@ pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilSe
     let admin = admin
         .with_streams(broker.clone())
         .with_local_storage_settings(local_storage_settings);
-    let admin = admin.with_users(user_admin);
+    let admin = admin.with_users(user_admin).with_access(access_admin);
     let admin = match &server_tls {
         Some(tls) => {
             let reload_tls = tls.clone();

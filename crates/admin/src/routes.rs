@@ -1546,6 +1546,74 @@ pub async fn remove_user(
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceAccessPolicyRequest {
+    /// Version from the last read, so a write based on a stale policy is
+    /// refused instead of silently undoing someone else's change.
+    pub expected_version: u64,
+    /// The whole new policy. `null` turns access control off.
+    pub policy: Option<fibril_broker::access::PolicyDocument>,
+}
+
+pub async fn access_policy(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<crate::server::AccessPolicyView>, StatusCode> {
+    check_auth(&server, &headers).await?;
+    let Some(access) = &server.access else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    access.policy().await.map(Json).map_err(|err| {
+        tracing::error!("access policy fetch failed: {err}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+pub async fn replace_access_policy(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<ReplaceAccessPolicyRequest>,
+) -> Result<Response, StatusCode> {
+    use crate::server::AccessPolicyUpdateError;
+
+    check_auth(&server, &headers).await?;
+    let Some(access) = &server.access else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    match access
+        .replace_policy(request.expected_version, request.policy)
+        .await
+    {
+        Ok(view) => Ok((StatusCode::OK, Json(view)).into_response()),
+        Err(AccessPolicyUpdateError::Invalid(problems)) => Ok((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "invalid_access_policy",
+                "message": problems.join("; "),
+                "problems": problems,
+            })),
+        )
+            .into_response()),
+        Err(AccessPolicyUpdateError::Conflict(current)) => {
+            Ok((StatusCode::CONFLICT, Json(current)).into_response())
+        }
+        Err(AccessPolicyUpdateError::Lockout(message)) => Ok(admin_error(
+            StatusCode::BAD_REQUEST,
+            "access_policy_lockout",
+            message,
+        )),
+        Err(AccessPolicyUpdateError::Failed(message)) => {
+            tracing::error!("access policy update failed: {message}");
+            Ok(admin_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "access_policy_update_failed",
+                message,
+            ))
+        }
+    }
+}
+
 pub async fn global_dlq(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,

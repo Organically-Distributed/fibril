@@ -57,6 +57,9 @@ pub const RUNTIME_SETTINGS_ATTRIBUTE: &str = "fibril/runtime_settings";
 /// hashes). Parallel to the runtime-settings document, kept separate so a
 /// settings write can never clobber users.
 pub const AUTH_USERS_ATTRIBUTE: &str = "fibril/auth_users";
+/// Cluster attribute carrying the authoritative access policy. Separate from
+/// the user document so that assigning roles never rewrites password hashes.
+pub const ACCESS_POLICY_ATTRIBUTE: &str = "fibril/access_policy";
 
 /// Heartbeat node-label key carrying a broker's local exclusive-cohort
 /// membership (JSON `Vec<LocalCohortMembership>`). The controller reads every
@@ -404,6 +407,21 @@ pub struct ClusterUsers {
 pub enum ClusterUsersUpdateOutcome {
     Stored(ClusterUsers),
     Conflict(Option<ClusterUsers>),
+}
+
+/// The cluster-authoritative access policy plus its CAS version. `policy` is
+/// `None` when access control has been turned off again, which is distinct
+/// from the attribute never having been written.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClusterAccessPolicy {
+    pub cluster_version: u64,
+    pub policy: Option<fibril_broker::access::PolicyDocument>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClusterAccessPolicyUpdateOutcome {
+    Stored(ClusterAccessPolicy),
+    Conflict(Option<ClusterAccessPolicy>),
 }
 
 /// Partitioning version carried by the client topology. Constant while
@@ -2685,6 +2703,130 @@ impl GanglionCoordination {
                             Ok(()) => last_applied_cluster_version = document.cluster_version,
                             Err(error) => {
                                 tracing::warn!(%error, "failed to adopt replicated auth users");
+                            }
+                        }
+                    }
+                }
+
+                if watch.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    pub fn access_policy_document(
+        &self,
+    ) -> Result<Option<ClusterAccessPolicy>, OpenraftAdapterError> {
+        self.cluster_attribute(ACCESS_POLICY_ATTRIBUTE)
+            .as_deref()
+            .map(decode_cluster_access_policy)
+            .transpose()
+    }
+
+    /// Update the access policy as the cluster truth. `expected_version` 0
+    /// means no cluster document exists yet. The caller validates the policy
+    /// first, this only orders the write.
+    pub async fn update_access_policy(
+        &self,
+        expected_version: u64,
+        policy: Option<&fibril_broker::access::PolicyDocument>,
+    ) -> Result<ClusterAccessPolicyUpdateOutcome, OpenraftAdapterError> {
+        for _ in 0..8 {
+            let current_raw = self.cluster_attribute(ACCESS_POLICY_ATTRIBUTE);
+            let current_document = current_raw
+                .as_deref()
+                .map(decode_cluster_access_policy)
+                .transpose()?;
+            let current_version = current_document
+                .as_ref()
+                .map(|document| document.cluster_version)
+                .unwrap_or(0);
+
+            if current_version != expected_version {
+                return Ok(ClusterAccessPolicyUpdateOutcome::Conflict(current_document));
+            }
+
+            let stored = ClusterAccessPolicy {
+                cluster_version: expected_version + 1,
+                policy: policy.cloned(),
+            };
+            let value = serde_json::to_string(&stored)
+                .map_err(|error| OpenraftAdapterError::Storage(error.to_string()))?;
+
+            match self
+                .forward_command(MetadataRaftCommand::CompareAndSetAttribute {
+                    key: ACCESS_POLICY_ATTRIBUTE.to_string(),
+                    expected: current_raw,
+                    value,
+                })
+                .await
+            {
+                Ok(_) => return Ok(ClusterAccessPolicyUpdateOutcome::Stored(stored)),
+                Err(OpenraftAdapterError::AttributeMismatch { .. }) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(OpenraftAdapterError::Storage(
+            "access policy update lost the CAS race repeatedly".to_string(),
+        ))
+    }
+
+    /// Adopt the cluster access policy into the local store as it changes.
+    /// If no cluster document exists yet and the local store holds a policy,
+    /// publish it once (first node wins, the rest adopt), so a standalone
+    /// node that becomes a cluster keeps its policy.
+    pub fn spawn_access_policy_sync(
+        self: &std::sync::Arc<Self>,
+        manager: std::sync::Arc<fibril_broker::access_store::AccessPolicyManager>,
+    ) -> tokio::task::JoinHandle<()> {
+        let provider = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            if provider.access_policy_document().ok().flatten().is_none() {
+                if let Some(document) = manager.snapshot().document {
+                    let _ = provider.update_access_policy(0, Some(&document)).await;
+                }
+            }
+
+            let mut watch = provider.node.watch_committed();
+            let mut last_applied_cluster_version = 0u64;
+            let mut last_bad_raw: Option<String> = None;
+            loop {
+                let raw_document = watch
+                    .borrow_and_update()
+                    .attributes
+                    .get(ACCESS_POLICY_ATTRIBUTE)
+                    .cloned();
+                let document = match raw_document.as_deref() {
+                    Some(raw) => match decode_cluster_access_policy(raw) {
+                        Ok(document) => {
+                            last_bad_raw = None;
+                            Some(document)
+                        }
+                        Err(error) => {
+                            if last_bad_raw.as_deref() != Some(raw) {
+                                tracing::warn!(
+                                    %error,
+                                    "replicated access policy document is invalid"
+                                );
+                                last_bad_raw = Some(raw.to_string());
+                            }
+                            None
+                        }
+                    },
+                    None => None,
+                };
+
+                if let Some(document) = document {
+                    if document.cluster_version > last_applied_cluster_version {
+                        match manager
+                            .adopt_document(document.cluster_version, document.policy)
+                            .await
+                        {
+                            Ok(()) => last_applied_cluster_version = document.cluster_version,
+                            Err(error) => {
+                                tracing::warn!(%error, "failed to adopt replicated access policy");
                             }
                         }
                     }
@@ -7849,4 +7991,10 @@ mod tests {
         assert_eq!(meta["public-b"]["upstream_sessions"], 0);
         provider.consensus_node().shutdown().await.unwrap();
     }
+}
+
+fn decode_cluster_access_policy(raw: &str) -> Result<ClusterAccessPolicy, OpenraftAdapterError> {
+    serde_json::from_str::<ClusterAccessPolicy>(raw).map_err(|error| {
+        OpenraftAdapterError::Storage(format!("decode access policy cluster document: {error}"))
+    })
 }

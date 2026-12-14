@@ -3,10 +3,13 @@ title: Access control
 description: Design for roles that allow or deny actions on topics, groups and administration, kept in one cluster document with a simple file format.
 ---
 
-This is a proposed design. Nothing here is implemented yet. The policy is a
-cluster document whose source follows
-[configuration sources](/development/config-sources/). Identity for forwarded
-sessions comes from the [private nodes](/development/private-nodes-design/)
+This design is partly implemented. Steps 1 and 2 of the
+[implementation order](#implementation-order) exist: the policy library
+(`fibril-access`), the cluster document and `GET` and `PUT /admin/api/access`.
+Nothing enforces the policy yet, so writing one does not restrict anyone until
+step 3 lands. The policy is a cluster document. The `seed` and `file` sources
+wait for [configuration sources](/development/config-sources/). Identity for
+forwarded sessions comes from the [private nodes](/development/private-nodes-design/)
 design.
 
 ## Problem
@@ -75,7 +78,10 @@ Administration actions have no resource:
 | `cluster.manage` | Drain, membership, rebalancing and recovery actions |
 | `attention.note` | Add notes to attention items and snooze them |
 
-`*` alone means every action, data and administration.
+`*` alone means every action, data and administration. `*` with resources,
+as in `"*: payments.**"`, means every data action on those resources. It does
+not include `access.edit`, which has to be named to be delegated, so a
+wildcard never hands out administration of a namespace by accident.
 
 ### Resources
 
@@ -116,6 +122,11 @@ Checking that a rule stays inside a scope compares patterns segment by
 segment: `payments.eu.*` is inside `payments.**`, while `payments.*` is not
 inside `payments.eu.**`. The check function exposes this so the dashboard can
 explain a refusal.
+
+A deny on scoped `access.edit`, as in `deny = ["access.edit: payments.cards.**"]`,
+cuts a hole in a delegated scope. A role is refused when any of its patterns
+shares a name with a denied one, so `payments.**` is refused as well as
+`payments.cards.visa`.
 
 `/` never appears in a name, so a pattern always reads unambiguously as topic
 and group. The order follows the client API and the wire format, where a group
@@ -192,6 +203,10 @@ payments-svc = ["payments-team"]
 
 Unknown actions, malformed patterns and roles that are assigned but not
 defined are errors that name the line, both at startup and in the dashboard.
+So are a data action without resources, an administration action with
+resources, and an unknown field such as a misspelled `allow`. Every problem in
+a document is reported at once. The API names each by role and rule number,
+for example "role `support`, deny rule 1", and the file checker adds the line.
 
 ## Default behavior
 
@@ -201,9 +216,12 @@ defined are errors that name the line, both at startup and in the dashboard.
 - The node principal used between brokers is outside the policy.
 - The loopback default user, which exists only while no users are defined, has
   every action.
-- The admin API refuses a policy change that would leave no user with
-  `access.edit`, so the cluster cannot be locked out of its own policy. File
-  mode reports the same condition as an error at startup.
+- The admin API refuses a policy change that would leave no existing user
+  with `access.edit` without a resource, so the cluster cannot be locked out
+  of its own policy. File mode reports the same condition as an error at
+  startup. Removing the last such user afterwards is not guarded yet.
+- Removing the policy, by writing `null` through the API, turns access control
+  off again. That differs from an empty policy, which denies everyone.
 
 ## Enforcement
 
@@ -268,7 +286,12 @@ passwords or certificates.
 The policy is a cluster document beside the user document, replicated through
 coordination and copied into each node's global store. It has its own version
 for compare-and-swap edits. Its source is `cluster`, `seed` or `file`, as for
-the other documents.
+the other documents. Only `cluster` exists so far.
+
+The API replaces the whole document: `PUT /admin/api/access` takes
+`{ "expected_version": 3, "policy": { ... } }` and answers 409 with the
+current policy when the version is stale. A standalone broker that joins a
+cluster publishes its policy once if the cluster has none.
 
 ## Implementation order
 
@@ -287,9 +310,9 @@ the other documents.
 
 ## Test plan
 
-- Pattern matching for `*`, `**`, trailing `*` within a segment, groups and the
-  default group, including names at the 128 byte limit, and rejection of a `*`
-  in the middle of a segment.
+- Pattern matching for `*`, `**`, a `*` at the start, middle and end of a
+  segment, groups and the default group, including names at the 128 byte
+  limit, and rejection of a second `*` in a segment.
 - Evaluation: allow only, deny only, mixed, multiple roles where one denies,
   and no roles at all.
 - Every protocol operation and admin route refuses a user without the action

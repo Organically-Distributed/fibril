@@ -139,6 +139,16 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
 
 ### Added
 
+- Access control policy, first part. The new `fibril-access` crate holds the
+  policy model from the [access control design](https://fibril.sh/development/access-control-design/):
+  roles with allow and deny rules, dotted resource patterns with `*` and `**`,
+  and one check function that explains each decision. The policy is stored as
+  a cluster document beside the user document and is read and replaced through
+  `GET` and `PUT /admin/api/access`, which refuse invalid policies, stale
+  writes and policies that would leave no existing user able to edit them.
+  Nothing enforces the policy yet: a stored policy does not restrict any
+  connection or admin request until enforcement is added.
+
 - Replicated durable streams fail over without an operator. When a stream's
   owner is lost, the recovery worker on the coordination leader seals the
   surviving copies at the next epoch, needs `E - W + 1` of them, promotes the

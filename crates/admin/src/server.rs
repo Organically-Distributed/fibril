@@ -244,6 +244,44 @@ pub trait UserAdmin: Send + Sync + 'static {
     async fn remove_user(&self, username: &str) -> Result<(), String>;
 }
 
+/// The access policy as the admin API returns it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccessPolicyView {
+    /// Version to send back as `expected_version` with the next write.
+    pub version: u64,
+    /// `None` while access control is off and every user may do everything.
+    pub policy: Option<fibril_broker::access::PolicyDocument>,
+    /// Users who hold `access.edit` without a resource and can change any
+    /// part of the policy.
+    pub root_editors: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AccessPolicyUpdateError {
+    /// The document failed validation. One message per problem, each naming
+    /// the role and rule it sits in.
+    Invalid(Vec<String>),
+    /// The policy changed since the caller read it.
+    Conflict(AccessPolicyView),
+    /// The policy would leave nobody able to change it again.
+    Lockout(String),
+    Failed(String),
+}
+
+/// Admin-side access policy management. The binary implements this over the
+/// broker policy store (standalone) or the cluster-authoritative document
+/// (cluster).
+#[async_trait]
+pub trait AccessAdmin: Send + Sync + 'static {
+    async fn policy(&self) -> Result<AccessPolicyView, String>;
+    /// Replace the whole policy. `None` turns access control off.
+    async fn replace_policy(
+        &self,
+        expected_version: u64,
+        policy: Option<fibril_broker::access::PolicyDocument>,
+    ) -> Result<AccessPolicyView, AccessPolicyUpdateError>;
+}
+
 pub struct AdminConfig {
     // TODO: better type, parse earlier
     pub bind: String,
@@ -326,6 +364,8 @@ pub struct AdminServer {
     pub streams: Option<Arc<dyn StreamAdmin>>,
     /// Optional user management surface for `/admin/api/users`.
     pub users: Option<Arc<dyn UserAdmin>>,
+    /// Optional access policy surface for `/admin/api/access`.
+    pub access: Option<Arc<dyn AccessAdmin>>,
     /// Optional drain controller for `POST /admin/api/drain`.
     pub drain: Option<Arc<dyn BrokerDrainController>>,
     /// Optional test-message publisher for `POST /admin/api/publish`.
@@ -416,6 +456,7 @@ impl AdminServer {
             runtime_settings_cluster: None,
             streams: None,
             users: None,
+            access: None,
             drain: None,
             test_publisher: None,
             queue_consumer_closer: None,
@@ -440,6 +481,12 @@ impl AdminServer {
     /// Attach the user management surface for `/admin/api/users`.
     pub fn with_users(mut self, users: Arc<dyn UserAdmin>) -> Self {
         self.users = Some(users);
+        self
+    }
+
+    /// Attach the access policy surface for `/admin/api/access`.
+    pub fn with_access(mut self, access: Arc<dyn AccessAdmin>) -> Self {
+        self.access = Some(access);
         self
     }
 
@@ -738,6 +785,10 @@ impl AdminServer {
             .route(
                 "/admin/api/users/{username}",
                 axum::routing::delete(routes::remove_user),
+            )
+            .route(
+                "/admin/api/access",
+                get(routes::access_policy).put(routes::replace_access_policy),
             )
             .route(
                 "/admin/api/global-dlq",
