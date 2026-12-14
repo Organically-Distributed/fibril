@@ -115,29 +115,33 @@ const fmt = (x) => {
   return Array.isArray(x) ? `${f(x[0])}–${f(x[1])}` : f(x);
 };
 
-// One before/after row drawn on a shared scale that starts at zero.
+// One before/after row as bar geometry on a shared scale that starts at zero.
+// The component draws it as HTML so chart text uses the page's own fonts and
+// sizes. An SVG scaled to the card would scale its text with the card width.
 /** @param {any[]} row One `m` entry: label, unit, before, after and which way is better. */
-export function dumbbell(row) {
+export function measure(row) {
   const [label, unit, b, a, better] = row;
-  // Drawn at about a card's width, label and values on their own lines so
-  // long labels never run into the numbers.
-  const W = 340, L = 6, R = 334, max = Math.max(hi(b), hi(a)) * 1.08;
-  const sx = (v) => L + (v / max) * (R - L);
-  const improved = better === "lower" ? mid(a) < mid(b) : mid(a) > mid(b);
-  const same = Math.abs(mid(a) - mid(b)) / Math.max(mid(b), 1e-9) < 0.005;
-  const tone = same ? "var(--muted)" : improved ? "var(--good)" : "var(--bad)";
-  const u = unit ? ` ${unit}` : "";
-  const y = 44;
-  return `<svg viewBox="0 0 ${W} 62" role="img" aria-label="${label}: ${fmt(b)} to ${fmt(a)}${u}">
-    <text x="${L}" y="13" class="tm" font-size="12">${label}</text>
-    <text x="${L}" y="29" class="tl" font-size="12.5">${fmt(b)} → ${fmt(a)}${u}</text>
-    <line x1="${L}" y1="${y}" x2="${R}" y2="${y}" stroke="var(--line)" stroke-width="1"/>
-    <line x1="${L}" y1="${y - 4}" x2="${L}" y2="${y + 4}" stroke="var(--line)"/>
-    <line x1="${sx(mid(b))}" y1="${y}" x2="${sx(mid(a))}" y2="${y}" stroke="${tone}" stroke-width="2" opacity="0.6"/>
-    <rect x="${sx(lo(b))}" y="${y - 5}" width="${Math.max(sx(hi(b)) - sx(lo(b)), 0)}" height="10" rx="5" fill="var(--muted)" opacity="0.35"/>
-    <circle cx="${sx(mid(b))}" cy="${y}" r="5" fill="var(--muted)"/>
-    <rect x="${sx(lo(a))}" y="${y - 5}" width="${Math.max(sx(hi(a)) - sx(lo(a)), 0)}" height="10" rx="5" fill="${tone}" opacity="0.35"/>
-    <circle cx="${sx(mid(a))}" cy="${y}" r="5.5" fill="${tone}"/>
-    <text x="${L}" y="60" class="tm" font-size="10">0</text>
-  </svg>`;
+  const max = Math.max(hi(b), hi(a)) || 1;
+  const pct = (v) => Math.round((v / max) * 1000) / 10;
+  const change = (mid(a) - mid(b)) / Math.max(mid(b), 1e-9);
+  const same = Math.abs(change) < 0.005;
+  const improved = better === "lower" ? change < 0 : change > 0;
+  // Past a doubling a percentage stops reading well, so it becomes a ratio.
+  const delta = same
+    ? "no change"
+    : change >= 1
+      ? `${(Math.round((mid(a) / mid(b)) * 10) / 10).toString()}×`
+      : `${change > 0 ? "+" : "−"}${Math.round(Math.abs(change) * 100)}%`;
+  const withUnit = (x) => (unit ? `${fmt(x)}${unit.startsWith("%") ? "" : " "}${unit}` : fmt(x));
+  // `solid` is the low end of the range and `full` the high end. A single
+  // value has both equal, so the whole bar is solid.
+  const bar = (x) => ({ value: withUnit(x), solid: pct(lo(x)), full: pct(hi(x)) });
+  return {
+    label,
+    tone: same ? "same" : improved ? "good" : "bad",
+    delta,
+    before: bar(b),
+    after: bar(a),
+    summary: `${label}: ${withUnit(b)} before, ${withUnit(a)} after`,
+  };
 }

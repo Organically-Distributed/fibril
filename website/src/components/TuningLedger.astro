@@ -1,13 +1,16 @@
 ---
-import { items, outcomes, dumbbell } from '../data/tuning-ledger.mjs';
+import { items, outcomes, measure } from '../data/tuning-ledger.mjs';
 
-const names: Record<string, string> = outcomes;
+// Outcome names are stored lower case and shown with a leading capital.
+const names: Record<string, string> = Object.fromEntries(
+  Object.entries(outcomes as Record<string, string>).map(([k, name]) => [k, name[0].toUpperCase() + name.slice(1)]),
+);
 const counts: Record<string, number> = Object.fromEntries(Object.keys(names).map((k) => [k, items.filter((it) => it.v === k).length]));
 ---
 
 <div class="tuning-ledger not-content" data-tuning-ledger>
   <div class="tl-filters" role="group" aria-label="Filter by outcome">
-    <button type="button" data-filter="all" aria-pressed="true">all <span>{items.length}</span></button>
+    <button type="button" data-filter="all" aria-pressed="true">All <span>{items.length}</span></button>
     {Object.entries(names).map(([k, name]) => (
       <button type="button" data-filter={k} aria-pressed="false">{name} <span>{counts[k]}</span></button>
     ))}
@@ -18,9 +21,28 @@ const counts: Record<string, number> = Object.fromEntries(Object.keys(names).map
         <div class="tl-top"><span class={`tl-outcome tl-${it.v}`}>{names[it.v]}</span><span class="tl-date">{it.date}</span></div>
         <h3>{it.title}</h3>
         <p class="tl-what">{it.what}</p>
-        <div class="tl-charts" set:html={it.m.map(dumbbell).join('')} />
-        <div><div class="tl-label">trade-off</div><p>{it.trade}</p></div>
-        <div><div class="tl-label">verdict</div><p>{it.why}</p></div>
+        <div class="tl-charts">
+          {it.m.map(measure).map((m) => (
+            <div class={`tl-measure tl-tone-${m.tone}`} role="img" aria-label={m.summary}>
+              <div class="tl-measure-head" aria-hidden="true">
+                <span class="tl-measure-label">{m.label}</span>
+                <span class="tl-delta">{m.delta}</span>
+              </div>
+              {[['before', m.before], ['after', m.after]].map(([which, bar]: any) => (
+                <Fragment>
+                  <span class="tl-bar-name" aria-hidden="true">{which}</span>
+                  <span class={`tl-track tl-track-${which}`} aria-hidden="true">
+                    <span class="tl-bar-range" style={`width:${bar.full}%`}></span>
+                    <span class="tl-bar-solid" style={`width:${bar.solid}%`}></span>
+                  </span>
+                  <span class="tl-bar-value" aria-hidden="true">{bar.value}</span>
+                </Fragment>
+              ))}
+            </div>
+          ))}
+        </div>
+        <div class="tl-note"><div class="tl-label">Trade-off</div><p>{it.trade}</p></div>
+        <div class="tl-note"><div class="tl-label">Verdict</div><p>{it.why}</p></div>
       </article>
     ))}
   </div>
@@ -41,46 +63,105 @@ const counts: Record<string, number> = Object.fromEntries(Object.keys(names).map
 </script>
 
 <style is:global>
+  /* Two columns of cards need more room than prose. Pages with story players
+     and wide tables widen the content column the same way. */
+  html:has(.tuning-ledger) { --sl-content-width: 64rem; }
+
+  /* Text sizes come from Starlight's own scale so the cards read as part of
+     the page: card text one step below body text, small print one below that.
+     Monospace is left to code. */
   .tuning-ledger {
     --tl-panel: var(--sl-color-gray-6); --tl-line: var(--sl-color-gray-5); --tl-text: var(--sl-color-white);
     --tl-muted: var(--sl-color-gray-2); --tl-dim: var(--sl-color-gray-3); --tl-acc: var(--sl-color-accent);
-    --tl-organic: #c38a65; --good: #8ad8b1; --bad: #e07b86; --tl-warn: #d8b46f;
-    --muted: var(--tl-dim); --line: var(--tl-line);
-    display: grid; gap: 14px; margin: 2rem 0;
+    --tl-organic: #c38a65; --tl-good: #8ad8b1; --tl-bad: #e07b86; --tl-warn: #d8b46f;
+    display: grid; gap: 1rem; margin: 2rem 0; font-family: var(--sl-font);
   }
-  :root[data-theme="light"] .tuning-ledger { --tl-organic: #8f5537; --good: #27704c; --bad: #a03f48; --tl-warn: #7e5b17; }
-  .tuning-ledger .tl-filters { display: flex; flex-wrap: wrap; gap: 8px; }
+  :root[data-theme="light"] .tuning-ledger { --tl-organic: #8f5537; --tl-good: #27704c; --tl-bad: #a03f48; --tl-warn: #7e5b17; }
+
+  .tuning-ledger .tl-filters { display: flex; flex-wrap: wrap; gap: 0.5rem; }
   .tuning-ledger .tl-filters button {
-    height: 32px; padding: 0 12px; border: 1px solid var(--tl-line); border-radius: 8px; background: var(--tl-panel);
-    color: var(--tl-text); font: 13px var(--sl-font); cursor: pointer; display: inline-flex; gap: 7px; align-items: center;
+    padding: 0.3rem 0.85rem; border: 1px solid var(--tl-line); border-radius: 999px; background: var(--tl-panel);
+    color: var(--tl-muted); font: 500 var(--sl-text-sm) / 1.4 var(--sl-font); cursor: pointer;
+    display: inline-flex; gap: 0.45rem; align-items: baseline;
   }
-  .tuning-ledger .tl-filters button span { font: 11px var(--sl-font-mono); color: var(--tl-dim); }
+  .tuning-ledger .tl-filters button span { font-size: var(--sl-text-xs); color: var(--tl-dim); font-variant-numeric: tabular-nums; }
+  .tuning-ledger .tl-filters button:hover { color: var(--tl-text); }
   .tuning-ledger .tl-filters button[aria-pressed="true"] {
-    border-color: color-mix(in srgb, var(--tl-acc) 42%, transparent); background: color-mix(in srgb, var(--tl-acc) 13%, var(--tl-panel));
+    color: var(--tl-text); border-color: color-mix(in srgb, var(--tl-acc) 55%, transparent);
+    background: color-mix(in srgb, var(--tl-acc) 16%, var(--tl-panel));
   }
   .tuning-ledger button:focus-visible { outline: 2px solid var(--tl-acc); outline-offset: 2px; }
-  .tuning-ledger .tl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-  @media (max-width: 760px) { .tuning-ledger .tl-grid { grid-template-columns: minmax(0, 1fr); } }
+
+  .tuning-ledger .tl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+  @media (max-width: 50rem) { .tuning-ledger .tl-grid { grid-template-columns: minmax(0, 1fr); } }
   .tuning-ledger article {
-    padding: 16px; border: 1px solid var(--tl-line); border-radius: 11px; background: var(--tl-panel);
-    display: grid; gap: 9px; align-content: start; min-width: 0; font-size: 13.5px; line-height: 1.6;
+    padding: 1.25rem; border: 1px solid var(--tl-line); border-radius: 0.75rem; background: var(--tl-panel);
+    display: grid; gap: 0.85rem; align-content: start; min-width: 0;
+    font-size: var(--sl-text-sm); line-height: 1.65; color: var(--tl-text);
   }
   .tuning-ledger article[hidden] { display: none; }
-  .tuning-ledger article p { margin: 0; color: var(--tl-text); }
-  .tuning-ledger article h3 { margin: 0; font-size: 15px; letter-spacing: -0.02em; line-height: 1.3; color: var(--tl-text); }
-  .tuning-ledger .tl-top { display: flex; gap: 12px; align-items: baseline; }
-  .tuning-ledger .tl-outcome { font: 11px var(--sl-font-mono); }
-  .tuning-ledger .tl-kept { color: var(--good); }
-  .tuning-ledger .tl-setting { color: var(--tl-acc); }
-  .tuning-ledger .tl-parked { color: var(--tl-warn); }
-  .tuning-ledger .tl-removed { color: var(--bad); }
-  .tuning-ledger .tl-pending { color: var(--tl-organic); }
-  .tuning-ledger .tl-date { font: 11px var(--sl-font-mono); color: var(--tl-dim); }
+  .tuning-ledger article p { margin: 0; }
+  .tuning-ledger article h3 {
+    margin: 0; font-size: var(--sl-text-lg); font-weight: 600; line-height: var(--sl-line-height-headings);
+    color: var(--tl-text);
+  }
   .tuning-ledger article .tl-what { color: var(--tl-muted); }
-  .tuning-ledger .tl-label { margin-bottom: 3px; color: var(--tl-organic); font: 12px var(--sl-font-mono); }
-  .tuning-ledger .tl-charts { display: grid; gap: 4px; }
-  .tuning-ledger .tl-charts svg { display: block; width: 100%; height: auto; }
-  .tuning-ledger svg .tm, .tuning-ledger svg .tl { font-family: var(--sl-font-mono); }
-  .tuning-ledger svg .tm:not([fill]) { fill: var(--tl-muted); }
-  .tuning-ledger svg .tl:not([fill]) { fill: var(--tl-text); }
+
+  .tuning-ledger .tl-top { display: flex; gap: 0.75rem; align-items: center; justify-content: space-between; }
+  .tuning-ledger .tl-outcome {
+    --tone: var(--tl-dim);
+    padding: 0.1rem 0.6rem; border-radius: 999px; font-size: var(--sl-text-xs); font-weight: 600;
+    color: var(--tone);
+    background: color-mix(in srgb, var(--tone) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--tone) 35%, transparent);
+  }
+  .tuning-ledger .tl-kept { --tone: var(--tl-good); }
+  .tuning-ledger .tl-setting { --tone: var(--tl-acc); }
+  .tuning-ledger .tl-parked { --tone: var(--tl-warn); }
+  .tuning-ledger .tl-removed { --tone: var(--tl-bad); }
+  .tuning-ledger .tl-pending { --tone: var(--tl-organic); }
+  .tuning-ledger .tl-date { font-size: var(--sl-text-xs); color: var(--tl-dim); font-variant-numeric: tabular-nums; }
+
+  .tuning-ledger .tl-label {
+    margin-bottom: 0.15rem; color: var(--tl-organic); font-size: var(--sl-text-xs); font-weight: 600;
+    letter-spacing: 0.04em; text-transform: uppercase;
+  }
+
+  /* Each measurement is a pair of bars from zero, sharing one scale. The
+     three columns are the row name, the bar and its value, so the bars of a
+     pair start and end on the same lines. */
+  .tuning-ledger .tl-charts {
+    display: grid; gap: 0.9rem; padding: 0.9rem 1rem; border-radius: 0.5rem;
+    background: color-mix(in srgb, var(--sl-color-black) 55%, var(--tl-panel));
+    border: 1px solid color-mix(in srgb, var(--tl-line) 70%, transparent);
+  }
+  .tuning-ledger .tl-measure {
+    --tone: var(--tl-dim);
+    display: grid; grid-template-columns: auto minmax(3rem, 1fr) auto; column-gap: 0.65rem; row-gap: 0.3rem; align-items: center;
+  }
+  .tuning-ledger .tl-tone-good { --tone: var(--tl-good); }
+  .tuning-ledger .tl-tone-bad { --tone: var(--tl-bad); }
+  .tuning-ledger .tl-measure-head {
+    grid-column: 1 / -1; display: flex; gap: 0.75rem; justify-content: space-between; align-items: baseline;
+    margin-bottom: 0.1rem; line-height: 1.35;
+  }
+  .tuning-ledger .tl-measure-label { font-weight: 500; color: var(--tl-text); }
+  .tuning-ledger .tl-delta { font-weight: 700; color: var(--tone); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .tuning-ledger .tl-bar-name { font-size: var(--sl-text-xs); color: var(--tl-dim); }
+  .tuning-ledger .tl-bar-value {
+    font-size: var(--sl-text-xs); font-weight: 600; color: var(--tl-muted); text-align: right; white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .tuning-ledger .tl-track {
+    --fill: var(--tl-dim);
+    position: relative; display: block; height: 0.8rem; border-radius: 0.25rem;
+    background: color-mix(in srgb, var(--tl-line) 55%, transparent);
+  }
+  .tuning-ledger .tl-track-after { --fill: var(--tone); }
+  .tuning-ledger .tl-track-after + .tl-bar-value { color: var(--tl-text); }
+  .tuning-ledger .tl-track span {
+    position: absolute; inset-block: 0; inset-inline-start: 0; min-width: 3px; border-radius: 0.25rem; background: var(--fill);
+  }
+  /* The paler stretch past the solid bar is the run to run range. */
+  .tuning-ledger .tl-bar-range { opacity: 0.4; }
 </style>
