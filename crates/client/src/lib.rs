@@ -579,6 +579,10 @@ pub enum CloseReason {
     ServerError { code: ReasonCode, message: String },
     /// Reserved for stream close-on-lag policies, not emitted yet.
     Lagged,
+    /// An access policy change removed this user's `consume` on the
+    /// subscription. A new subscribe fails with code 403 until the policy
+    /// allows it again, so the client does not resubscribe on its own.
+    Forbidden { message: String },
 }
 
 impl CloseReason {
@@ -589,6 +593,7 @@ impl CloseReason {
             ReasonCode::OwnerMoved => CloseReason::OwnerMoved,
             ReasonCode::BrokerShutdown => CloseReason::BrokerShutdown,
             ReasonCode::Lagged => CloseReason::Lagged,
+            ReasonCode::Forbidden => CloseReason::Forbidden { message },
             other => CloseReason::ServerError {
                 code: other,
                 message,

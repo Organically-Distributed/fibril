@@ -470,11 +470,13 @@ public sealed partial class Client : IAsyncDisposable
     /// Whether a typed close ends the subscription (the supervisor stops and
     /// surfaces it) rather than triggering a re-subscribe. Topic deletion, a
     /// server error, and the reserved lag close are terminal; a recreate is
-    /// terminal only when the user opted out of auto-resubscribe.
+    /// terminal only when the user opted out of auto-resubscribe. A forbidden
+    /// close is terminal because a new subscribe is refused until the access
+    /// policy changes.
     /// </summary>
     internal static bool IsTerminalClose(ReasonCode code, bool autoResubscribe) => code switch
     {
-        ReasonCode.TopicDeleted or ReasonCode.ServerError or ReasonCode.Lagged => true,
+        ReasonCode.TopicDeleted or ReasonCode.ServerError or ReasonCode.Lagged or ReasonCode.Forbidden => true,
         ReasonCode.Recreate => !autoResubscribe,
         _ => false,
     };

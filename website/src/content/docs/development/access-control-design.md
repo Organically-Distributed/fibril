@@ -3,11 +3,13 @@ title: Access control
 description: Design for roles that allow or deny actions on topics, groups and administration, kept in one cluster document with a simple file format.
 ---
 
-This design is partly implemented. Steps 1 and 2 of the
+This design is partly implemented. Steps 1 to 3 of the
 [implementation order](#implementation-order) exist: the policy library
-(`fibril-access`), the cluster document and `GET` and `PUT /admin/api/access`.
-Nothing enforces the policy yet, so writing one does not restrict anyone until
-step 3 lands. The policy is a cluster document. The `seed` and `file` sources
+(`fibril-access`), the cluster document with `GET` and `PUT /admin/api/access`,
+and enforcement of `publish`, `consume` and `declare` on client connections.
+The admin API and dashboard are not limited by the policy yet.
+[Access control](/deployment/access-control/) is the operator guide, with
+examples. The policy is a cluster document. The `seed` and `file` sources
 wait for [configuration sources](/development/config-sources/). Identity for
 forwarded sessions comes from the [private nodes](/development/private-nodes-design/)
 design.
@@ -228,21 +230,33 @@ for example "role `support`, deny rule 1", and the file checker adds the line.
 One check function serves the protocol, the admin API, the CLI and the planned
 MCP server.
 
-- **Protocol.** The broker checks when a connection first publishes to a topic
-  and group, subscribes, declares, deletes or purges.
+- **Protocol.** The broker checks every publish, subscribe and declare on a
+  client connection. Deleting and purging have no protocol operation, so they
+  are covered with the admin API. A queue without a group, and a stream, are
+  checked as the `default` group. A resumed session is checked as the user it
+  authenticated as before the reconnect.
 - **Creating by use.** A publish or subscribe that would create a queue, group
   or stream, as standalone brokers do for undeclared queues, needs `declare` on
-  it as well. Using one that already exists needs only `publish` or `consume`. Results are cached per
-  connection and keyed by the policy version, so the cost is one map lookup per
-  publish batch. Settling a delivery needs no separate check, since only the
-  subscription that received it can settle it.
+  it as well. Using one that already exists needs only `publish` or `consume`.
+  This part is not implemented: the broker has no cheap way yet to tell an
+  existing queue that is unloaded from one that does not exist. Allowed results
+  are cached per connection and dropped when the policy or the user list
+  changes, so the cost is one map lookup per publish with no allocation, and
+  nothing at all while no policy is set. Refusals are not cached. Settling a
+  delivery needs no separate check, since only the subscription that received
+  it can settle it.
 - **Policy changes.** A new policy version clears every connection's cache.
   Subscriptions the user may no longer consume close with a new reason code,
-  `Forbidden`, and later requests fail with a new error code,
-  `ERR_FORBIDDEN` (403).
+  `Forbidden` (25), and later requests fail with a new error code,
+  `ERR_FORBIDDEN` (403). A connection notices on its next event, so an idle one
+  takes up to a heartbeat or topology tick. A reconcile after a reconnect is
+  followed by the same sweep, since it can restore subscriptions without a
+  subscribe request.
 - **Forwarded sessions.** The public broker checks before forwarding, to reject
   early, and the owner checks again against the acting user, as the
-  authoritative decision. A 403 from the owner is relayed unchanged.
+  authoritative decision. A 403 from the owner is relayed unchanged. Both
+  checks are in place and share the code path of a direct connection, but no
+  test drives them through a forwarded session yet.
 - **Admin API and dashboard.** Each route maps to an action. Listings include
   only topics the user may `view`, and the dashboard hides controls the user
   cannot use.

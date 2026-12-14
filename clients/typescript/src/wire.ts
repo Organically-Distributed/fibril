@@ -1341,6 +1341,8 @@ export const REASON_CODES = {
   brokerShutdown: 22,
   cohortRemoved: 23,
   lagged: 24,
+  /** An access policy change removed the user's consume on the subscription. */
+  forbidden: 25,
   serverError: 40,
 } as const;
 export type ReasonCode = number;

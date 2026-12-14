@@ -1,0 +1,353 @@
+---
+title: Access control
+description: Limit what each user may publish, consume and declare with roles, with worked policy examples and what clients see when a request is refused.
+---
+
+By default every authenticated user may do everything. An access policy
+changes that: it gives users roles, and a role says which actions are allowed
+or denied on which topics. This page shows how to write and apply one. The
+[access control design](/development/access-control-design/) has the full
+reasoning and the parts still to come.
+
+## What is enforced today
+
+| Area | State |
+| --- | --- |
+| `publish`, `consume` and `declare` on client connections | Enforced, in all five clients |
+| Open subscriptions when the policy changes | Closed if they lost `consume` |
+| Requests forwarded through a public broker | Checked as the client's user, by the public broker and again by the owner |
+| `view`, `read`, `delete`, `purge`, `replay` and the administration actions | Accepted in a policy, not enforced yet |
+| The admin API and dashboard | Not limited by the policy. Protect them with `[admin.auth]` and network access |
+
+Two more limits apply for now. A publish or subscribe that creates a queue on
+a standalone broker needs only `publish` or `consume`, not `declare` as well.
+And the policy can only be written through the admin API, not from a file.
+
+## How a policy is read
+
+- A **user** has any number of **roles**.
+- A role has `allow` rules and `deny` rules.
+- A rule is one line: actions, a colon, then resources.
+  `"publish, consume: billing.**"` covers two actions on everything under
+  `billing`.
+
+A request is allowed when some rule in the user's roles allows it and no rule
+in any of the user's roles denies it. Deny always wins, whatever the order.
+Once a policy exists, a user with no roles can connect and do nothing.
+
+### Resource patterns
+
+Topic names are dotted, as in `billing.eu.invoices`. A pattern names a topic,
+and optionally one group after a `/`.
+
+| Pattern | Covers |
+| --- | --- |
+| `billing.invoices` | That topic, every group |
+| `billing.*` | One more segment: `billing.invoices`, not `billing.eu.invoices` |
+| `billing.**` | Everything under `billing`, at any depth, and `billing` itself |
+| `**.dlq` | Every topic ending in `dlq` |
+| `billing.inv*` | `billing.invoices` and `billing.inventory` |
+| `billing.invoices/workers` | Only the `workers` group of that topic |
+| `billing.**/workers` | The `workers` group of every topic under `billing` |
+| `**` | Everything |
+
+A queue used without a group is the `default` group, so
+`billing.invoices/default` names exactly that. Streams have no groups and are
+checked as the `default` group too.
+
+A segment may hold one `*`, and a pattern may hold one `**`. There are no
+regular expressions.
+
+## Examples
+
+Each example is a complete policy. Every one keeps an `ops` role for an
+administrator, because a policy must leave at least one existing user able to
+change it.
+
+### One service publishes, another consumes
+
+The checkout service may only add orders. The fulfilment service may only take
+them. Neither can touch anything else.
+
+```json
+{
+  "roles": {
+    "ops": { "allow": ["*"] },
+    "order-writer": { "allow": ["publish: orders.**"] },
+    "order-worker": { "allow": ["consume: orders.**"] }
+  },
+  "users": {
+    "alice": ["ops"],
+    "checkout-svc": ["order-writer"],
+    "fulfilment-svc": ["order-worker"]
+  }
+}
+```
+
+| User | Request | Result |
+| --- | --- | --- |
+| `checkout-svc` | publish to `orders.new` | allowed |
+| `checkout-svc` | subscribe to `orders.new` | refused, no rule allows it |
+| `fulfilment-svc` | subscribe to `orders.new` | allowed |
+| `fulfilment-svc` | publish to `orders.new` | refused |
+| `checkout-svc` | publish to `billing.invoices` | refused |
+
+Acknowledging a delivery needs no permission of its own. Only the subscription
+that received a message can settle it.
+
+### A team owns a namespace
+
+The payments team runs its own queues: it creates them, publishes and
+consumes. It may also read one queue that belongs to billing, through its own
+group, without getting anything else there.
+
+```json
+{
+  "roles": {
+    "ops": { "allow": ["*"] },
+    "payments-team": {
+      "allow": [
+        "publish, consume, declare: payments.**",
+        "consume: billing.invoices/payments"
+      ]
+    }
+  },
+  "users": {
+    "alice": ["ops"],
+    "payments-svc": ["payments-team"]
+  }
+}
+```
+
+| User | Request | Result |
+| --- | --- | --- |
+| `payments-svc` | declare `payments.refunds` | allowed |
+| `payments-svc` | publish to `payments.eu.cards` | allowed |
+| `payments-svc` | subscribe to `billing.invoices`, group `payments` | allowed |
+| `payments-svc` | subscribe to `billing.invoices`, default group | refused |
+| `payments-svc` | publish to `billing.invoices` | refused |
+
+### Everything except one area
+
+An operator may work with every topic except payroll. The allow is broad and
+the deny carves the exception out. Because deny wins, it holds even though the
+`*` rule would otherwise cover payroll.
+
+```json
+{
+  "roles": {
+    "ops": { "allow": ["*"] },
+    "operator": {
+      "allow": ["publish, consume, declare: **"],
+      "deny": ["*: payroll.**"]
+    }
+  },
+  "users": {
+    "alice": ["ops"],
+    "omar": ["operator"]
+  }
+}
+```
+
+| User | Request | Result |
+| --- | --- | --- |
+| `omar` | publish to `orders.new` | allowed |
+| `omar` | subscribe to `payroll.salaries` | refused by the deny rule |
+| `alice` | subscribe to `payroll.salaries` | allowed, she does not hold the denying role |
+
+A deny also reaches across roles. Giving a user both `ops` and a role that
+denies payroll leaves them without payroll access.
+
+### Guard rails on a shared role
+
+The reporting service may read every topic, except audit trails, wherever
+they are. A deny rule in a role of its own makes that a standing rule: add
+`no-audit` to any user and no other role they hold can undo it.
+
+```json
+{
+  "roles": {
+    "ops": { "allow": ["*"] },
+    "app": { "allow": ["publish, consume, declare: app.**"] },
+    "reporting": { "allow": ["consume: **"] },
+    "no-audit": { "deny": ["*: **.audit"] }
+  },
+  "users": {
+    "alice": ["ops"],
+    "web-svc": ["app"],
+    "report-svc": ["reporting", "no-audit"]
+  }
+}
+```
+
+| User | Request | Result |
+| --- | --- | --- |
+| `report-svc` | subscribe to `app.events` | allowed |
+| `report-svc` | subscribe to `app.audit` | refused by `no-audit` |
+| `report-svc` | subscribe to `billing.eu.audit` | refused by `no-audit` |
+| `web-svc` | subscribe to `app.audit` | allowed, it does not hold `no-audit` |
+
+### Rules as tables
+
+Tools that generate policy can write a rule as a table instead of a line. The
+two forms mean the same and can be mixed.
+
+```json
+{
+  "roles": {
+    "ops": { "allow": [{ "actions": ["*"] }] },
+    "order-writer": {
+      "allow": [{ "actions": ["publish"], "resources": ["orders.**", "returns.**"] }]
+    }
+  },
+  "users": { "alice": ["ops"], "checkout-svc": ["order-writer"] }
+}
+```
+
+## Applying a policy
+
+The policy is one cluster document. Write it on any node and it replicates to
+all. Each write replaces the whole document and names the version it was based
+on, so two people editing at once cannot silently undo each other.
+
+Read the current policy and its version:
+
+```sh
+curl -s http://localhost:8081/admin/api/access
+```
+
+```json
+{ "version": 0, "policy": null, "root_editors": [] }
+```
+
+`"policy": null` means access control is off. Write a policy by sending the
+version back as `expected_version`:
+
+```sh
+curl -s -X PUT http://localhost:8081/admin/api/access \
+  -H 'content-type: application/json' \
+  -d '{
+    "expected_version": 0,
+    "policy": {
+      "roles": {
+        "ops": { "allow": ["*"] },
+        "order-writer": { "allow": ["publish: orders.**"] }
+      },
+      "users": { "alice": ["ops"], "checkout-svc": ["order-writer"] }
+    }
+  }'
+```
+
+The reply is the stored policy with its new version. With `[admin.auth]`
+enabled, add `-u user:password`.
+
+A write is refused, and nothing changes, when:
+
+| Reply | Meaning |
+| --- | --- |
+| 400 `invalid_access_policy` | The policy has mistakes. `problems` lists every one with its role and rule number |
+| 400 `access_policy_lockout` | No existing user would hold `access.edit`, so nobody could change the policy again |
+| 409, with the current policy | `expected_version` is stale. Re-read, reapply the change and retry |
+
+A refused policy names each mistake:
+
+```json
+{
+  "code": "invalid_access_policy",
+  "problems": [
+    "role `order-writer`, allow rule 1: `publish` applies to topics, so the rule needs resources after a colon",
+    "role `order-worker`, allow rule 2: unknown action `subscribe`",
+    "user `bob`: role `auditor` is assigned but not defined"
+  ]
+}
+```
+
+To turn access control off again, write `"policy": null`. That differs from an
+empty policy, `{}`, which denies everyone.
+
+### Rolling it out
+
+1. Create the users first, including the one who will administer the policy.
+   The lockout guard only counts users that exist.
+2. Write a policy that gives every current user a role. A user left out can
+   connect but is refused everything.
+3. Watch for refusals in client logs and tighten from there.
+
+A change takes effect on open connections without a reconnect: the next
+request is checked against the new policy, and idle connections pick it up
+within a heartbeat or topology tick.
+
+## What clients see
+
+A refused request fails with code `403` and a message that names the action,
+the resource and the rule that decided:
+
+```text
+`publish` on `billing.invoices/default` denied, no rule in the user's roles allows it
+`consume` on `payroll.salaries/default` denied by role operator, rule deny 1 (`*: payroll.**`)
+```
+
+The connection stays open and other requests are unaffected. Clients do not
+retry a 403, since it cannot succeed until the policy changes.
+
+In the Rust client:
+
+```rust
+match publisher.publish_confirmed(NewMessage::text("order")).await {
+    Ok(_) => {}
+    Err(FibrilError::Failure { code: 403, msg }) => {
+        tracing::error!("not allowed to publish here: {msg}");
+    }
+    Err(other) => return Err(other.into()),
+}
+```
+
+Only a confirmed publish reports the refusal to the caller. An unconfirmed
+publish returns before the broker answers, so a refused one is not stored and
+the caller is not told.
+
+When a policy change removes a user's `consume` on something they are
+subscribed to, the broker closes that subscription with the reason
+`Forbidden`. Clients surface it as a final close and do not resubscribe:
+
+```rust
+while let SubEvent::Delivery(message) = subscription.recv().await {
+    handle(message).await;
+}
+if let Some(CloseReason::Forbidden { message }) = subscription.close_reason() {
+    tracing::error!("subscription closed by the access policy: {message}");
+}
+```
+
+The other clients expose the same reason code, 25, through their typed close:
+`ReasonForbidden` in Go, `ReasonCode.Forbidden` in C#, `REASON_FORBIDDEN` in
+Python and `REASON_CODES.forbidden` in TypeScript.
+
+## Who is outside the policy
+
+- **Brokers.** Connections between nodes are not users and are never limited,
+  so replication and forwarding keep working whatever the policy says.
+- **The default user.** The built-in `fibril` user, accepted from loopback
+  only, has every action while no users are defined. Creating the first user
+  ends that, on open connections too.
+
+## All actions
+
+| Action | Covers | Enforced |
+| --- | --- | --- |
+| `publish` | Publish and delayed publish | yes |
+| `consume` | Subscribe, and settle that subscription's deliveries | yes |
+| `declare` | Create queues, groups and streams, and change their settings | yes, for client declares |
+| `delete` | Delete queues and streams | not yet |
+| `purge` | Empty a queue | not yet |
+| `replay` | Replay or move dead-lettered messages | not yet |
+| `view` | See a topic's name, settings and metrics | not yet |
+| `read` | Read stored payloads outside a subscription | not yet |
+| `settings.view`, `settings.edit` | Runtime settings | not yet |
+| `users.edit` | Create, change and remove users | not yet |
+| `access.edit` | Change the policy | counted by the lockout guard only |
+| `cluster.manage` | Drain, membership and recovery actions | not yet |
+| `attention.note` | Notes on attention items | not yet |
+
+`*` alone means every action. `*` with resources, as in `"*: payroll.**"`,
+means every data action on those resources.

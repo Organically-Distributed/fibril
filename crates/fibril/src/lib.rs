@@ -2285,6 +2285,10 @@ pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilSe
         };
 
     let mut connection_settings = ConnectionSettings::new(None)
+        .with_access(fibril_broker::access_store::AccessGate::new(
+            access_store.clone(),
+            user_store.clone(),
+        ))
         .with_publisher_cache_idle_timeout_ms(runtime.idle_queue_cleanup.publisher_idle_timeout_ms)
         .with_reconnect_grace_ms(runtime.connection.reconnect_grace_ms)
         .with_resume_session_restart_ttl_ms(runtime.connection.resume_session_restart_ttl_ms)

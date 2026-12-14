@@ -92,6 +92,10 @@ export const sidebar = [
         slug: "deployment/cluster",
       },
       {
+        label: "Access control",
+        slug: "deployment/access-control",
+      },
+      {
         label: "Admin dashboard",
         slug: "admin-dashboard",
       },

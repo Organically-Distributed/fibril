@@ -788,6 +788,10 @@ pub enum ReasonCode {
     CohortRemoved,
     /// Reserved for stream close-on-lag policies, not emitted yet.
     Lagged,
+    /// An access policy change removed the user's `consume` on this
+    /// subscription. Resubscribing fails with `ERR_FORBIDDEN` until the policy
+    /// allows it again.
+    Forbidden,
     /// A server-side error closed the subscription.
     ServerError,
     /// A code from a newer peer, preserved verbatim.
@@ -811,6 +815,7 @@ impl ReasonCode {
             Self::BrokerShutdown => 22,
             Self::CohortRemoved => 23,
             Self::Lagged => 24,
+            Self::Forbidden => 25,
             Self::ServerError => 40,
             Self::Other(code) => code,
         }
@@ -832,6 +837,7 @@ impl ReasonCode {
             22 => Self::BrokerShutdown,
             23 => Self::CohortRemoved,
             24 => Self::Lagged,
+            25 => Self::Forbidden,
             40 => Self::ServerError,
             other => Self::Other(other),
         }
@@ -1094,6 +1100,11 @@ pub const ERR_CONFLICT: u16 = 409;
 // Not-owner is a topology or state conflict, not an auth failure. Retrying
 // against the current owner is valid, so 403-style "forbidden" is misleading.
 pub const ERR_NOT_OWNER: u16 = ERR_CONFLICT;
+/// The access policy does not allow this user the action on this resource.
+/// The connection stays open and other requests are unaffected. Retrying
+/// cannot succeed until the policy changes, so clients fail the request
+/// without retrying.
+pub const ERR_FORBIDDEN: u16 = 403;
 /// Malformed request the client should fix rather than retry (e.g. a nil cohort
 /// member id).
 pub const ERR_INVALID: u16 = 400;

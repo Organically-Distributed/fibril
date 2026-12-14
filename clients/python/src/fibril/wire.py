@@ -157,6 +157,8 @@ REASON_OWNER_MOVED = 21
 REASON_BROKER_SHUTDOWN = 22
 REASON_COHORT_REMOVED = 23
 REASON_LAGGED = 24
+#: An access policy change removed the user's consume on the subscription.
+REASON_FORBIDDEN = 25
 REASON_SERVER_ERROR = 40
 
 

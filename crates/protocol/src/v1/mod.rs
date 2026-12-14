@@ -4,6 +4,7 @@
 
 pub use fibril_wire::*;
 
+mod access;
 pub mod client;
 mod connection_writer;
 pub mod forwarding;

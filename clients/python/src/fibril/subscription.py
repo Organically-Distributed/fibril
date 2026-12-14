@@ -49,8 +49,15 @@ def _is_terminal_close(code: int, auto_resubscribe: bool) -> bool:
     """Whether a typed close ends the subscription (the supervisor stops and
     surfaces it) rather than triggering a re-subscribe. Topic deletion, a
     server error, and the reserved lag close are terminal; a recreate is
-    terminal only when the user opted out of auto-resubscribe."""
-    if code in (wire.REASON_TOPIC_DELETED, wire.REASON_SERVER_ERROR, wire.REASON_LAGGED):
+    terminal only when the user opted out of auto-resubscribe. A forbidden
+    close is terminal because a new subscribe is refused until the access
+    policy changes."""
+    if code in (
+        wire.REASON_TOPIC_DELETED,
+        wire.REASON_SERVER_ERROR,
+        wire.REASON_LAGGED,
+        wire.REASON_FORBIDDEN,
+    ):
         return True
     if code == wire.REASON_RECREATE:
         return not auto_resubscribe

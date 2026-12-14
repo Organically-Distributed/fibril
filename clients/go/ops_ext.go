@@ -722,6 +722,7 @@ const (
 	ReasonBrokerShutdown      ReasonCode = 22
 	ReasonCohortRemoved       ReasonCode = 23
 	ReasonLagged              ReasonCode = 24
+	ReasonForbidden           ReasonCode = 25
 	ReasonServerError         ReasonCode = 40
 )
 

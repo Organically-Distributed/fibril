@@ -348,7 +348,9 @@ interface SupervisorClient {
  * Whether a typed close ends the subscription (the supervisor stops and
  * surfaces it) rather than triggering a re-subscribe. Topic deletion, a
  * server error, and the reserved lag close are terminal; a recreate is
- * terminal only when the user opted out of auto-resubscribe. Everything else
+ * terminal only when the user opted out of auto-resubscribe. A forbidden
+ * close is terminal because a new subscribe is refused until the access
+ * policy changes. Everything else
  * (an owner move, a broker drain, a recreate under the default) is the
  * supervisor's cue to re-subscribe.
  */
@@ -357,6 +359,7 @@ function isTerminalClose(code: number, autoResubscribe: boolean): boolean {
     case REASON_CODES.topicDeleted:
     case REASON_CODES.serverError:
     case REASON_CODES.lagged:
+    case REASON_CODES.forbidden:
       return true;
     case REASON_CODES.recreate:
       return !autoResubscribe;

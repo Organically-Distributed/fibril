@@ -323,6 +323,12 @@ fn supervise_forward<R, M, F>(
                     stamp_reason(&user_reason, CloseReason::TopicDeleted);
                     return;
                 }
+                // The access policy no longer allows this user to consume
+                // here. A resubscribe would be refused, so the close is final.
+                Some(reason @ CloseReason::Forbidden { .. }) => {
+                    stamp_reason(&user_reason, reason.clone());
+                    return;
+                }
                 // The broker advised a recreate and the user opted out of
                 // automatic resubscribes, so surface the typed close instead.
                 Some(CloseReason::Recreated) if !client.shared.opts.auto_resubscribe => {

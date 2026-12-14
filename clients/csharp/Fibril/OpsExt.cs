@@ -198,6 +198,8 @@ public enum ReasonCode : ushort
     BrokerShutdown = 22,
     CohortRemoved = 23,
     Lagged = 24,
+    /// <summary>An access policy change removed the user's consume on the subscription.</summary>
+    Forbidden = 25,
     ServerError = 40,
 }
 

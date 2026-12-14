@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use stroma_core::{GlobalKey, GlobalStore, PutOutcome, StromaError};
 use tokio::sync::watch;
 
-use crate::auth_store::NODE_PRINCIPAL;
+use crate::auth_store::{NODE_PRINCIPAL, UserStoreManager};
 
 const ACCESS_NAMESPACE: &str = "fibril";
 const ACCESS_KEY: &str = "access_policy";
@@ -162,6 +162,97 @@ impl AccessPolicyManager {
     }
 }
 
+/// What decides a request on a connection: the policy, and the user list,
+/// which the default user's standing depends on.
+///
+/// The decision rules, in order:
+/// - with no policy, everything is allowed;
+/// - the node principal is outside the policy;
+/// - the built-in default user has every action while no users are defined.
+///   It only exists in that state, and a fresh broker with a policy but no
+///   users would otherwise be unusable from its own machine;
+/// - a connection with no user is denied, since there is no one to hold a
+///   role;
+/// - everyone else is decided by the policy.
+#[derive(Clone)]
+pub struct AccessGate {
+    policy: Arc<AccessPolicyManager>,
+    users: Arc<UserStoreManager>,
+}
+
+/// Identifies one state of everything a decision depends on. Cached decisions
+/// are valid only while this stays equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccessGeneration {
+    policy_version: u64,
+    /// Part of the generation because defining the first user ends the
+    /// default user's standing without touching the policy.
+    any_users: bool,
+    /// Distinguishes "no policy at version n" from the initial state.
+    enforcing: bool,
+}
+
+impl AccessGeneration {
+    /// Whether a policy is in effect. When it is not, callers can skip
+    /// checks entirely.
+    pub fn enforcing(&self) -> bool {
+        self.enforcing
+    }
+}
+
+impl AccessGate {
+    pub fn new(policy: Arc<AccessPolicyManager>, users: Arc<UserStoreManager>) -> Self {
+        Self { policy, users }
+    }
+
+    pub fn generation(&self) -> AccessGeneration {
+        let current = self.policy.current.borrow();
+        AccessGeneration {
+            policy_version: current.version,
+            any_users: self.users.has_users(),
+            enforcing: current.policy.is_some(),
+        }
+    }
+
+    /// Decide a request. The error is a message fit to return to the client:
+    /// it names the action, the resource and the rule that decided.
+    pub fn authorize(
+        &self,
+        principal: Option<&str>,
+        action: Action,
+        resource: Option<Resource<'_>>,
+    ) -> Result<(), String> {
+        let Some(policy) = self.policy.current.borrow().policy.clone() else {
+            return Ok(());
+        };
+        let target = || match resource {
+            Some(Resource {
+                topic,
+                group: Some(group),
+            }) => format!(" on `{topic}/{group}`"),
+            Some(Resource { topic, group: None }) => format!(" on `{topic}`"),
+            None => String::new(),
+        };
+        let Some(principal) = principal else {
+            return Err(format!(
+                "`{action}`{} denied, access control is on and this connection has no user",
+                target()
+            ));
+        };
+        if principal == NODE_PRINCIPAL
+            || (principal == crate::auth_store::DEFAULT_USERNAME && !self.users.has_users())
+        {
+            return Ok(());
+        }
+        let decision = policy.check(principal, action, resource);
+        if decision.is_allowed() {
+            Ok(())
+        } else {
+            Err(format!("`{action}`{} {decision}", target()))
+        }
+    }
+}
+
 fn access_key() -> GlobalKey {
     GlobalKey {
         namespace: ACCESS_NAMESPACE.to_string(),
@@ -274,6 +365,72 @@ mod tests {
         ));
         assert_eq!(manager.snapshot().version, stored.version);
         assert!(!manager.snapshot().allows("bob", Action::Publish, None));
+    }
+
+    #[tokio::test]
+    async fn the_gate_applies_the_standing_exemptions_and_explains_refusals() {
+        let (store, _dir) = open_store("access-gate").await;
+        let users = Arc::new(
+            UserStoreManager::load_from_store(store.clone(), &[])
+                .await
+                .expect("load users"),
+        );
+        let manager = Arc::new(
+            AccessPolicyManager::load_from_store(store)
+                .await
+                .expect("load"),
+        );
+        let gate = AccessGate::new(manager.clone(), users.clone());
+        let orders = Some(Resource::group("orders", "default"));
+
+        // No policy: nothing is checked, with or without a user.
+        let open = gate.generation();
+        assert!(!open.enforcing());
+        assert!(gate.authorize(None, Action::Publish, orders).is_ok());
+
+        manager
+            .replace(0, Some(policy(SUPPORT_ONLY)))
+            .await
+            .expect("store policy");
+        let enforcing = gate.generation();
+        assert!(enforcing.enforcing());
+        assert_ne!(open, enforcing);
+
+        assert!(
+            gate.authorize(Some(NODE_PRINCIPAL), Action::Publish, orders)
+                .is_ok()
+        );
+        assert!(gate.authorize(Some("bob"), Action::View, orders).is_ok());
+        assert_eq!(
+            gate.authorize(Some("bob"), Action::Publish, orders),
+            Err(
+                "`publish` on `orders/default` denied, no rule in the user's roles allows it"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            gate.authorize(
+                Some("bob"),
+                Action::View,
+                Some(Resource::topic("payroll.eu"))
+            ),
+            Err(
+                "`view` on `payroll.eu` denied by role support, rule deny 1 (`view: payroll.**`)"
+                    .to_string()
+            )
+        );
+        assert!(gate.authorize(None, Action::Publish, orders).is_err());
+
+        // The default user stands in for an administrator only until the
+        // first real user exists, and that moment changes the generation.
+        let default_user = Some(crate::auth_store::DEFAULT_USERNAME);
+        assert!(gate.authorize(default_user, Action::Purge, orders).is_ok());
+        users
+            .upsert_user("alice", "some-pass")
+            .await
+            .expect("create");
+        assert!(gate.authorize(default_user, Action::Purge, orders).is_err());
+        assert_ne!(enforcing, gate.generation());
     }
 
     #[tokio::test]

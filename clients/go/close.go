@@ -39,10 +39,12 @@ func (c *closeReasonCell) get() *CloseReason {
 // isTerminalClose reports whether a typed close ends the subscription (the
 // supervisor stops and surfaces it) rather than triggering a re-subscribe.
 // Topic deletion, a server error, and the reserved lag close are terminal; a
-// recreate is terminal only when the user opted out of auto-resubscribe.
+// recreate is terminal only when the user opted out of auto-resubscribe. A
+// forbidden close is terminal because a new subscribe is refused until the
+// access policy changes.
 func isTerminalClose(code ReasonCode, autoResubscribe bool) bool {
 	switch code {
-	case ReasonTopicDeleted, ReasonServerError, ReasonLagged:
+	case ReasonTopicDeleted, ReasonServerError, ReasonLagged, ReasonForbidden:
 		return true
 	case ReasonRecreate:
 		return !autoResubscribe

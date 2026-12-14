@@ -41,6 +41,9 @@ use fibril_broker::{
         StreamSubEnd, SubscribeStart,
     },
 };
+use crate::v1::access::ConnectionAccess;
+use fibril_broker::access::Action;
+use fibril_broker::access_store::AccessGate;
 use fibril_metrics::{ConnectionStats, ForwardOp, ForwardStats, TcpStats};
 use fibril_util::net::{TcpListener, TcpStream};
 use fibril_util::sniff::{
@@ -298,6 +301,11 @@ type CohortKey = (String, Option<String>, String);
 
 struct ConnState {
     authenticated: bool,
+    /// The user this session authenticated as, kept so a resumed session,
+    /// which may skip AUTH, is still checked against the access policy as
+    /// that user. Never the node principal: cluster privileges are proven on
+    /// every transport and must not be inherited through a resume.
+    principal: Option<String>,
     subs: HashMap<SubKey, SubState>,
     /// Plexus stream subscriptions on this connection, keyed by (topic, partition).
     stream_subs: HashMap<StreamSubKey, StreamSubState>,
@@ -309,6 +317,8 @@ struct ConnState {
 /// State for one Plexus stream subscription: the fan-out registration plus the
 /// tasks that backfill and deliver records. Acks settle the durable cursor.
 struct StreamSubState {
+    /// Id the client knows the subscription by, for a close notice.
+    sub_id: u64,
     /// The durable cursor name, when the subscription is durable (acks advance it).
     /// `None` for an ephemeral subscription (acks are no-ops).
     durable_name: Option<String>,
@@ -1131,6 +1141,7 @@ impl LogicalConnection {
             client_id,
             state: Mutex::new(ConnState {
                 authenticated: false,
+                principal: None,
                 subs: HashMap::new(),
                 stream_subs: HashMap::new(),
                 exclusive_forwarders: HashMap::new(),
@@ -1250,6 +1261,95 @@ async fn cleanup_connection_state(
             &owned,
         );
     }
+}
+
+/// The user a request is checked against. On a forwarded session it is the
+/// user the public broker authenticated, and an empty name there means that
+/// broker had none, which must not fall back to this connection's own node
+/// principal. Otherwise it is the user of this transport, or the one the
+/// session authenticated as before a resume.
+fn access_principal<'a>(
+    forwarded: &'a Option<ForwardedSession>,
+    authenticated: &'a Option<String>,
+    session: &'a Option<String>,
+) -> Option<&'a str> {
+    match forwarded {
+        Some(marker) => Some(marker.acting_user.as_str()).filter(|user| !user.is_empty()),
+        None => authenticated.as_deref().or(session.as_deref()),
+    }
+}
+
+/// Close every subscription on the connection that its user may no longer
+/// consume, each with a `Forbidden` notice. Run when the policy changes and
+/// after a reconcile, which can restore subscriptions without a subscribe
+/// request. Returns whether anything was closed.
+#[allow(clippy::too_many_arguments)]
+async fn revoke_forbidden_subscriptions(
+    broker: &Arc<Broker<StromaEngine>>,
+    logical: &Arc<LogicalConnection>,
+    connection_stats: &Arc<ConnectionStats>,
+    conn_id: &Uuid,
+    access: &mut ConnectionAccess,
+    principal: Option<&str>,
+    tx: &mpsc::Sender<Frame>,
+    req_id_gen: &ReqIdGenerator,
+) -> bool {
+    let (queue_keys, stream_keys) = {
+        let state = logical.state.lock().await;
+        (
+            state.subs.keys().cloned().collect::<Vec<_>>(),
+            state.stream_subs.keys().cloned().collect::<Vec<_>>(),
+        )
+    };
+    let mut closed = Vec::new();
+    for (topic, partition, group) in queue_keys {
+        let Err(message) = access.check(principal, Action::Consume, &topic, group.as_deref())
+        else {
+            continue;
+        };
+        if let Some(removed) = remove_subscription(
+            broker,
+            logical,
+            connection_stats,
+            conn_id,
+            &topic,
+            partition,
+            group.as_deref(),
+        )
+        .await
+        {
+            closed.push((removed.sub_id, message));
+        }
+    }
+    for (topic, partition) in stream_keys {
+        let Err(message) = access.check(principal, Action::Consume, &topic, None) else {
+            continue;
+        };
+        let removed = logical
+            .state
+            .lock()
+            .await
+            .stream_subs
+            .remove(&(topic, partition));
+        if let Some(sub) = removed {
+            closed.push((sub.sub_id, message));
+            teardown_stream_sub(sub).await;
+        }
+    }
+    let any = !closed.is_empty();
+    for (sub_id, message) in closed {
+        if let Ok(frame) = wire::encode_subscription_closed(
+            req_id_gen.next_id(),
+            &SubscriptionClosed {
+                sub_id,
+                code: ReasonCode::Forbidden,
+                message,
+            },
+        ) {
+            let _ = tx.send(frame).await;
+        }
+    }
+    any
 }
 
 async fn remove_subscription(
@@ -1876,6 +1976,7 @@ async fn install_stream_subscription(
     let replaced = logical.state.lock().await.stream_subs.insert(
         (sub.topic.clone(), sub.partition),
         StreamSubState {
+            sub_id,
             durable_name: sub.durable_name,
             channel,
             auto_ack: sub.auto_ack,
@@ -2621,6 +2722,9 @@ pub struct ConnectionSettings {
     /// Forwarding counters. The owner side counts forwarded sessions here
     /// whether or not this broker forwards itself.
     forward_stats: Arc<ForwardStats>,
+    /// Access policy checks. Absent on paths that run without access
+    /// control, where every request is allowed.
+    access: Option<AccessGate>,
 }
 
 impl ConnectionSettings {
@@ -2633,7 +2737,14 @@ impl ConnectionSettings {
             session_store: None,
             forwarder: None,
             forward_stats: ForwardStats::new(),
+            access: None,
         }
+    }
+
+    /// Check client requests against the access policy.
+    pub fn with_access(mut self, access: AccessGate) -> Self {
+        self.access = Some(access);
+        self
     }
 
     /// Count forwarding activity in `stats`, typically the process metrics.
@@ -3377,6 +3488,8 @@ where
     // Set on an owner when a public broker marks this connection as acting
     // for one of its clients. Such a session never forwards again.
     let mut forwarded_identity: Option<ForwardedSession> = None;
+    let mut session_principal: Option<String> = logical.state.lock().await.principal.clone();
+    let mut access = ConnectionAccess::new(connection_settings.access.clone());
     let forwarder = connection_settings.forwarder.clone();
     let forward_stats = connection_settings.forward_stats.clone();
     let transport_generation = logical.attach_transport(frame_tx_high_prio.clone());
@@ -3399,6 +3512,8 @@ where
         {
             let mut state = logical.state.lock().await;
             state.authenticated = true;
+            state.principal = Some(identity.clone());
+            session_principal = Some(identity.clone());
             authenticated_principal = Some(identity.clone());
         }
         frame_limit.authenticate();
@@ -3640,6 +3755,31 @@ where
                 }
             }
         };
+
+        // A policy or user list change is picked up on the next event of any
+        // kind. The heartbeat and topology ticks bound how long an idle
+        // connection keeps a subscription it lost the right to.
+        if access.refresh()
+            && revoke_forbidden_subscriptions(
+                &broker,
+                &logical,
+                &connection_stats,
+                &conn_id,
+                &mut access,
+                access_principal(
+                    &forwarded_identity,
+                    &authenticated_principal,
+                    &session_principal,
+                ),
+                &frame_tx_high_prio,
+                &req_id_gen_clone,
+            )
+            .await
+        {
+            connection_settings
+                .persist_session_skeleton(client_id, &logical)
+                .await;
+        }
 
         let mut frame = match loop_event {
             LoopEvent::Frame(f) => f,
@@ -3905,8 +4045,17 @@ where
                                 {
                                     let mut state = logical.state.lock().await;
                                     state.authenticated = true;
+                                    if auth_frame.username
+                                        != fibril_broker::auth_store::NODE_PRINCIPAL
+                                    {
+                                        state.principal = Some(auth_frame.username.clone());
+                                        session_principal = Some(auth_frame.username.clone());
+                                    }
                                     authenticated_principal = Some(auth_frame.username.clone());
                                 }
+                                // Decisions remembered for the session's
+                                // earlier user do not carry over.
+                                access.forget();
                                 frame_limit.authenticate();
                                 frame_tx_high_prio
                                     .send(try_encode(Op::AuthOk, frame.request_id, &())?)
@@ -3980,6 +4129,7 @@ where
                 );
                 forward_stats.forwarded_session_opened();
                 forwarded_identity = Some(marker);
+                access.forget();
                 frame_tx_high_prio
                     .send(wire::encode_forwarded_session_ok(
                         frame.request_id,
@@ -4024,6 +4174,24 @@ where
                 frame_tx_high_prio
                     .send(try_encode(Op::ReconcileResult, frame.request_id, &result)?)
                     .await?;
+                // A reconcile can restore subscriptions without a subscribe
+                // request, so what it left open is checked here. Anything the
+                // user may not consume closes with a `Forbidden` notice.
+                revoke_forbidden_subscriptions(
+                    &broker,
+                    &logical,
+                    &connection_stats,
+                    &conn_id,
+                    &mut access,
+                    access_principal(
+                        &forwarded_identity,
+                        &authenticated_principal,
+                        &session_principal,
+                    ),
+                    &frame_tx_high_prio,
+                    &req_id_gen_clone,
+                )
+                .await;
                 // The reconciled set is authoritative for this session, so
                 // refresh the durable skeleton (also captures a restart-adopted
                 // session's first real subscription set).
@@ -4654,6 +4822,32 @@ where
                     continue;
                 }
 
+                // Checked before routing, so a public broker refuses early and
+                // the owner, which sees the forwarded user, decides for real.
+                if let Err(message) = access.check(
+                    access_principal(
+                        &forwarded_identity,
+                        &authenticated_principal,
+                        &session_principal,
+                    ),
+                    Action::Consume,
+                    &sub.topic,
+                    sub.group.as_deref(),
+                ) {
+                    frame_tx_high_prio
+                        .send(try_encode(
+                            Op::SubscribeErr,
+                            frame.request_id,
+                            &ErrorMsg {
+                                code: ERR_FORBIDDEN,
+                                message,
+                            },
+                        )?)
+                        .await?;
+                    metrics.error();
+                    continue;
+                }
+
                 // Captured for a possible redirect (the identity is moved into
                 // the install args below).
                 let sub_topic = sub.topic.clone();
@@ -4881,6 +5075,26 @@ where
             x if x == Op::DeclareQueue as u16 => {
                 let declare: DeclareQueue =
                     decode_or_400!(frame, frame_tx_high_prio, metrics, DeclareQueue);
+                if let Err(message) = access.check(
+                    access_principal(
+                        &forwarded_identity,
+                        &authenticated_principal,
+                        &session_principal,
+                    ),
+                    Action::Declare,
+                    &declare.topic,
+                    declare.group.as_deref(),
+                ) {
+                    send_error_response_and_count(
+                        &frame_tx_high_prio,
+                        &metrics,
+                        frame.request_id,
+                        ERR_FORBIDDEN,
+                        message,
+                    )
+                    .await;
+                    continue;
+                }
                 let meta = match to_declare_meta(&declare).await {
                     Ok(meta) => meta,
                     Err(message) => {
@@ -5007,6 +5221,26 @@ where
             x if x == Op::DeclarePlexus as u16 => {
                 let declare: DeclarePlexus =
                     decode_or_400!(frame, frame_tx_high_prio, metrics, DeclarePlexus);
+                if let Err(message) = access.check(
+                    access_principal(
+                        &forwarded_identity,
+                        &authenticated_principal,
+                        &session_principal,
+                    ),
+                    Action::Declare,
+                    &declare.topic,
+                    None,
+                ) {
+                    send_error_response_and_count(
+                        &frame_tx_high_prio,
+                        &metrics,
+                        frame.request_id,
+                        ERR_FORBIDDEN,
+                        message,
+                    )
+                    .await;
+                    continue;
+                }
 
                 let requested = declare
                     .partition_count
@@ -5135,6 +5369,29 @@ where
             x if x == Op::SubscribeStream as u16 => {
                 let sub: SubscribeStream =
                     decode_or_400!(frame, frame_tx_high_prio, metrics, SubscribeStream);
+                if let Err(message) = access.check(
+                    access_principal(
+                        &forwarded_identity,
+                        &authenticated_principal,
+                        &session_principal,
+                    ),
+                    Action::Consume,
+                    &sub.topic,
+                    None,
+                ) {
+                    frame_tx_high_prio
+                        .send(try_encode(
+                            Op::SubscribeErr,
+                            frame.request_id,
+                            &ErrorMsg {
+                                code: ERR_FORBIDDEN,
+                                message,
+                            },
+                        )?)
+                        .await?;
+                    metrics.error();
+                    continue;
+                }
 
                 // Redirect a subscribe to a stream partition this node does not
                 // own (cluster mode), so the subscriber attaches to the owner's
@@ -5379,6 +5636,26 @@ where
                     decode_wire_or_400!(frame, frame_tx_low_prio, metrics, wire::decode_publish);
                 if let Some(counter) = &conn_published {
                     counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Err(message) = access.check(
+                    access_principal(
+                        &forwarded_identity,
+                        &authenticated_principal,
+                        &session_principal,
+                    ),
+                    Action::Publish,
+                    &pubreq.topic,
+                    pubreq.group.as_deref(),
+                ) {
+                    send_error_response_and_count(
+                        &frame_tx_low_prio,
+                        &metrics,
+                        frame.request_id,
+                        ERR_FORBIDDEN,
+                        message,
+                    )
+                    .await;
+                    continue;
                 }
                 // Covers queue and stream publishes. A frame under the decoder
                 // cap can still carry a payload slightly over the limit.
@@ -5638,6 +5915,26 @@ where
                 );
                 if let Some(counter) = &conn_published {
                     counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Err(message) = access.check(
+                    access_principal(
+                        &forwarded_identity,
+                        &authenticated_principal,
+                        &session_principal,
+                    ),
+                    Action::Publish,
+                    &pubreq.topic,
+                    pubreq.group.as_deref(),
+                ) {
+                    send_error_response_and_count(
+                        &frame_tx_low_prio,
+                        &metrics,
+                        frame.request_id,
+                        ERR_FORBIDDEN,
+                        message,
+                    )
+                    .await;
+                    continue;
                 }
                 if !check_message_size(
                     &connection_settings,

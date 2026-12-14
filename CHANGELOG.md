@@ -146,8 +146,15 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   a cluster document beside the user document and is read and replaced through
   `GET` and `PUT /admin/api/access`, which refuse invalid policies, stale
   writes and policies that would leave no existing user able to edit them.
-  Nothing enforces the policy yet: a stored policy does not restrict any
-  connection or admin request until enforcement is added.
+  The broker enforces `publish`, `consume` and `declare` on client
+  connections. A refused request fails with the new error code 403
+  (`ERR_FORBIDDEN`) and a message naming the action, the resource and the rule
+  that decided. A policy change applies to open connections, and a
+  subscription that lost its `consume` closes with the new reason code 25
+  (`Forbidden`), which all five clients treat as a final close. While no
+  policy is set nothing is checked. The admin API and dashboard are not
+  limited by the policy yet. See the
+  [access control guide](https://fibril.sh/deployment/access-control/).
 
 - Replicated durable streams fail over without an operator. When a stream's
   owner is lost, the recovery worker on the coordination leader seals the
