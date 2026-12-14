@@ -1,0 +1,303 @@
+//! Who may change the access policy through the admin API, end to end against
+//! a booted standalone broker with admin auth on: the configured admin login
+//! is unrestricted, broker users are admitted only while a policy is in
+//! effect, a holder of unscoped `access.edit` may change anything, and a
+//! delegated administrator may change only roles inside their resources.
+
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+#[allow(dead_code)]
+mod common;
+
+const OPERATOR: (&str, &str) = ("root", "root-pass");
+const PASSWORD: &str = "some-pass";
+
+struct Api {
+    http: reqwest::Client,
+    base: String,
+}
+
+impl Api {
+    async fn call(
+        &self,
+        who: (&str, &str),
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = self
+            .http
+            .request(method, format!("{}{path}", self.base))
+            .basic_auth(who.0, Some(who.1));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.expect("request");
+        let status = response.status();
+        let text = response.text().await.expect("body");
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    async fn get(&self, who: (&str, &str), path: &str) -> (StatusCode, Value) {
+        self.call(who, reqwest::Method::GET, path, None).await
+    }
+
+    async fn put(&self, who: (&str, &str), path: &str, body: Value) -> (StatusCode, Value) {
+        self.call(who, reqwest::Method::PUT, path, Some(body)).await
+    }
+
+    async fn post(&self, who: (&str, &str), path: &str, body: Value) -> (StatusCode, Value) {
+        self.call(who, reqwest::Method::POST, path, Some(body))
+            .await
+    }
+
+    async fn delete(&self, who: (&str, &str), path: &str) -> (StatusCode, Value) {
+        self.call(who, reqwest::Method::DELETE, path, None).await
+    }
+}
+
+fn policy() -> Value {
+    json!({
+        "roles": {
+            "ops": { "allow": ["*"] },
+            "payments-admin": { "allow": ["access.edit: payments.**"] },
+            "support": { "allow": ["view: **"], "deny": ["view: payroll.**"] }
+        },
+        "users": { "alice": ["ops"], "pat": ["payments-admin"], "bob": ["support"] }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_edits_are_limited_by_the_callers_access_edit() {
+    let server = common::boot_server("fibril-access-scoped", "api", true, |config| {
+        config.admin.auth.enabled = true;
+        config.admin.auth.username = OPERATOR.0.to_string();
+        config.admin.auth.password = Some(OPERATOR.1.to_string());
+    })
+    .await;
+    let api = Api {
+        http: reqwest::Client::new(),
+        base: format!("http://{}/admin/api", server.admin_addr),
+    };
+    let alice = ("alice", PASSWORD);
+    let pat = ("pat", PASSWORD);
+    let bob = ("bob", PASSWORD);
+
+    for user in ["alice", "pat", "bob", "carol"] {
+        let (status, body) = api
+            .post(
+                OPERATOR,
+                "/users",
+                json!({ "username": user, "password": PASSWORD }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    // Without a policy the admin API stays with the configured login.
+    assert_eq!(api.get(alice, "/access").await.0, StatusCode::UNAUTHORIZED);
+    // Role edits need a policy to edit.
+    let (status, body) = api
+        .put(OPERATOR, "/access/roles/ops", json!({ "allow": ["*"] }))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // A draft is checked without being stored.
+    let (status, body) = api
+        .post(
+            OPERATOR,
+            "/access/validate",
+            json!({ "policy": { "roles": { "r": { "allow": ["fly: **"] } } } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_access_policy");
+    let (status, body) = api
+        .post(OPERATOR, "/access/validate", json!({ "policy": policy() }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "valid": true, "root_editors": ["alice"] }));
+    assert!(api.get(OPERATOR, "/access").await.1["policy"].is_null());
+
+    // The check answers from a draft too.
+    let (status, body) = api
+        .post(
+            OPERATOR,
+            "/access/check",
+            json!({ "user": "bob", "action": "view", "topic": "payroll.eu", "policy": policy() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "allowed": false,
+            "explanation": "denied by role support, rule deny 1 (`view: payroll.**`)"
+        })
+    );
+
+    let (status, body) = api
+        .put(
+            OPERATOR,
+            "/access",
+            json!({ "expected_version": 0, "policy": policy() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Users are admitted now, with their own password only.
+    assert_eq!(api.get(bob, "/access").await.0, StatusCode::OK);
+    assert_eq!(
+        api.get(("bob", "wrong"), "/access").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, body) = api
+        .post(
+            bob,
+            "/access/check",
+            json!({ "user": "bob", "action": "settings.view" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["allowed"], false);
+
+    // Routes outside the access API are open only to users who hold every
+    // action, so admitting users gives none of them more than their roles.
+    assert_eq!(api.get(alice, "/users").await.0, StatusCode::OK);
+    assert_eq!(api.get(pat, "/users").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(api.get(bob, "/users").await.0, StatusCode::FORBIDDEN);
+
+    // A user without access.edit changes nothing.
+    let (status, body) = api
+        .put(
+            bob,
+            "/access/roles/support",
+            json!({ "allow": ["view: **"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "access_forbidden");
+
+    // The delegated administrator creates and assigns roles inside
+    // payments.** and nowhere else.
+    let (status, body) = api
+        .put(
+            pat,
+            "/access/roles/payments-reader",
+            json!({ "allow": ["consume: payments.eu.**"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["policy"]["roles"]["payments-reader"],
+        json!({ "allow": ["consume: payments.eu.**"] })
+    );
+    let (status, body) = api
+        .put(
+            pat,
+            "/access/roles/billing-reader",
+            json!({ "allow": ["consume: billing.**"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("`billing.**`")),
+        "{body}"
+    );
+    // Not an administration action, not their own scope, not a role that
+    // already reaches outside it, and not the whole document.
+    for (path, body) in [
+        (
+            "/access/roles/helper",
+            json!({ "allow": ["settings.view"] }),
+        ),
+        (
+            "/access/roles/payments-admin",
+            json!({ "allow": ["access.edit: **"] }),
+        ),
+        (
+            "/access/roles/ops",
+            json!({ "allow": ["view: payments.**"] }),
+        ),
+        (
+            "/access",
+            json!({ "expected_version": 2, "policy": policy() }),
+        ),
+    ] {
+        let (status, reply) = api.put(pat, path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {reply}");
+    }
+
+    let (status, body) = api
+        .put(
+            pat,
+            "/access/users/carol",
+            json!({ "roles": ["payments-reader"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["policy"]["users"]["carol"], json!(["payments-reader"]));
+    let (status, body) = api
+        .put(
+            pat,
+            "/access/users/carol",
+            json!({ "roles": ["payments-reader", "ops"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // Nor may they take a role outside their scope away from someone.
+    let (status, body) = api
+        .put(pat, "/access/users/alice", json!({ "roles": [] }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // A role still assigned cannot be deleted, an unassigned one can.
+    let (status, body) = api.delete(pat, "/access/roles/payments-reader").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_access_policy");
+    let (status, body) = api
+        .put(pat, "/access/users/carol", json!({ "roles": [] }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["policy"]["users"].get("carol").is_none(), "{body}");
+    let (status, body) = api.delete(pat, "/access/roles/payments-reader").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        api.delete(pat, "/access/roles/payments-reader").await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // The unscoped editor may change anything, except lock everyone out.
+    let (status, body) = api
+        .put(
+            alice,
+            "/access/roles/support",
+            json!({ "allow": ["view: **", "settings.view"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = api
+        .put(alice, "/access/users/alice", json!({ "roles": [] }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "access_policy_lockout");
+
+    // Removing the policy ends the users' admission, and the configured
+    // login still works.
+    let version = api.get(alice, "/access").await.1["version"].clone();
+    let (status, body) = api
+        .put(
+            alice,
+            "/access",
+            json!({ "expected_version": version, "policy": null }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(api.get(alice, "/access").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(api.get(OPERATOR, "/access").await.0, StatusCode::OK);
+
+    server.handle.abort();
+}

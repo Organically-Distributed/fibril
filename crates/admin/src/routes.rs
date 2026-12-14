@@ -22,7 +22,7 @@ use fibril_metrics::{BrokerStatsSnapshot, StorageStatsSnapshot, SystemSnapshot, 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::auth::check_admin_auth;
+use crate::auth::AdminCaller;
 use crate::server::{AdminServer, RuntimeSettingsClusterUpdateOutcome};
 
 #[derive(Serialize)]
@@ -457,7 +457,7 @@ pub(crate) async fn check_auth(
     server: &AdminServer,
     headers: &axum::http::HeaderMap,
 ) -> Result<(), StatusCode> {
-    check_admin_auth(headers, &server.config.auth, &server.sessions).await
+    server.authorize(headers).await
 }
 
 /// A buffered queue counts written copies instead of synced ones, so its
@@ -1556,14 +1556,67 @@ pub struct ReplaceAccessPolicyRequest {
     pub policy: Option<fibril_broker::access::PolicyDocument>,
 }
 
+/// The access routes identify the caller themselves instead of using
+/// `check_auth`: a delegated administrator, who holds `access.edit` on some
+/// resources and little else, must be able to reach them.
+async fn access_caller<'a>(
+    server: &'a AdminServer,
+    headers: &axum::http::HeaderMap,
+) -> Result<(AdminCaller, &'a Arc<dyn crate::server::AccessAdmin>), StatusCode> {
+    let caller = server.caller(headers).await?;
+    let access = server.access.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    Ok((caller, access))
+}
+
+fn access_update_response(
+    result: Result<crate::server::AccessPolicyView, crate::server::AccessPolicyUpdateError>,
+) -> Response {
+    match result {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(error) => access_error_response(error),
+    }
+}
+
+fn access_error_response(error: crate::server::AccessPolicyUpdateError) -> Response {
+    use crate::server::AccessPolicyUpdateError;
+    match error {
+        AccessPolicyUpdateError::Invalid(problems) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "invalid_access_policy",
+                "message": problems.join("; "),
+                "problems": problems,
+            })),
+        )
+            .into_response(),
+        AccessPolicyUpdateError::Conflict(current) => {
+            (StatusCode::CONFLICT, Json(current)).into_response()
+        }
+        AccessPolicyUpdateError::Lockout(message) => {
+            admin_error(StatusCode::BAD_REQUEST, "access_policy_lockout", message)
+        }
+        AccessPolicyUpdateError::Forbidden(message) => {
+            admin_error(StatusCode::FORBIDDEN, "access_forbidden", message)
+        }
+        AccessPolicyUpdateError::NotFound(message) => {
+            admin_error(StatusCode::NOT_FOUND, "access_not_found", message)
+        }
+        AccessPolicyUpdateError::Failed(message) => {
+            tracing::error!("access policy update failed: {message}");
+            admin_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "access_policy_update_failed",
+                message,
+            )
+        }
+    }
+}
+
 pub async fn access_policy(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<crate::server::AccessPolicyView>, StatusCode> {
-    check_auth(&server, &headers).await?;
-    let Some(access) = &server.access else {
-        return Err(StatusCode::NOT_FOUND);
-    };
+    let (_, access) = access_caller(&server, &headers).await?;
     access.policy().await.map(Json).map_err(|err| {
         tracing::error!("access policy fetch failed: {err}");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -1575,43 +1628,89 @@ pub async fn replace_access_policy(
     headers: axum::http::HeaderMap,
     Json(request): Json<ReplaceAccessPolicyRequest>,
 ) -> Result<Response, StatusCode> {
-    use crate::server::AccessPolicyUpdateError;
+    let (caller, access) = access_caller(&server, &headers).await?;
+    Ok(access_update_response(
+        access
+            .replace_policy(&caller, request.expected_version, request.policy)
+            .await,
+    ))
+}
 
-    check_auth(&server, &headers).await?;
-    let Some(access) = &server.access else {
-        return Err(StatusCode::NOT_FOUND);
-    };
-    match access
-        .replace_policy(request.expected_version, request.policy)
-        .await
-    {
-        Ok(view) => Ok((StatusCode::OK, Json(view)).into_response()),
-        Err(AccessPolicyUpdateError::Invalid(problems)) => Ok((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "code": "invalid_access_policy",
-                "message": problems.join("; "),
-                "problems": problems,
-            })),
-        )
-            .into_response()),
-        Err(AccessPolicyUpdateError::Conflict(current)) => {
-            Ok((StatusCode::CONFLICT, Json(current)).into_response())
-        }
-        Err(AccessPolicyUpdateError::Lockout(message)) => Ok(admin_error(
-            StatusCode::BAD_REQUEST,
-            "access_policy_lockout",
-            message,
-        )),
-        Err(AccessPolicyUpdateError::Failed(message)) => {
-            tracing::error!("access policy update failed: {message}");
-            Ok(admin_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "access_policy_update_failed",
-                message,
-            ))
-        }
-    }
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateAccessPolicyRequest {
+    pub policy: Option<fibril_broker::access::PolicyDocument>,
+}
+
+pub async fn validate_access_policy(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<ValidateAccessPolicyRequest>,
+) -> Result<Response, StatusCode> {
+    let (_, access) = access_caller(&server, &headers).await?;
+    Ok(
+        match access.validate_policy(request.policy.as_ref()).await {
+            Ok(root_editors) => (
+                StatusCode::OK,
+                Json(serde_json::json!({ "valid": true, "root_editors": root_editors })),
+            )
+                .into_response(),
+            Err(error) => access_error_response(error),
+        },
+    )
+}
+
+pub async fn check_access(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<crate::server::AccessCheckRequest>,
+) -> Result<Response, StatusCode> {
+    let (_, access) = access_caller(&server, &headers).await?;
+    Ok(match access.check(request).await {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(error) => access_error_response(error),
+    })
+}
+
+pub async fn put_access_role(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(role): axum::extract::Path<String>,
+    Json(spec): Json<fibril_broker::access::RoleSpec>,
+) -> Result<Response, StatusCode> {
+    let (caller, access) = access_caller(&server, &headers).await?;
+    Ok(access_update_response(
+        access.put_role(&caller, &role, spec).await,
+    ))
+}
+
+pub async fn delete_access_role(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(role): axum::extract::Path<String>,
+) -> Result<Response, StatusCode> {
+    let (caller, access) = access_caller(&server, &headers).await?;
+    Ok(access_update_response(
+        access.delete_role(&caller, &role).await,
+    ))
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetAccessUserRolesRequest {
+    pub roles: Vec<String>,
+}
+
+pub async fn set_access_user_roles(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(user): axum::extract::Path<String>,
+    Json(request): Json<SetAccessUserRolesRequest>,
+) -> Result<Response, StatusCode> {
+    let (caller, access) = access_caller(&server, &headers).await?;
+    Ok(access_update_response(
+        access.set_user_roles(&caller, &user, request.roles).await,
+    ))
 }
 
 pub async fn global_dlq(

@@ -10,8 +10,10 @@ mod server;
 mod storage_usage;
 pub mod setup;
 
+pub use auth::AdminCaller;
 pub use server::{
-    AccessAdmin, AccessPolicyUpdateError, AccessPolicyView, AdminConfig, AdminServer, AdminServerError, AdminUserInfo, BrokerDrainController,
+    AccessAdmin, AccessCheckRequest, AccessCheckResult, AccessPolicyUpdateError,
+    AccessPolicyView, AdminConfig, AdminServer, AdminServerError, AdminUserInfo, BrokerDrainController,
     BrokerTestPublisher, CertInfoProvider, CoordinationMembershipManager, DrainOutcome,
     QueueRepartitionManager, RecoveryOverrideManager, RecoveryResourceKind,
     RuntimeSettingsClusterStore, RuntimeSettingsClusterUpdateOutcome,

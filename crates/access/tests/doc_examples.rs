@@ -32,7 +32,7 @@ fn every_policy_on_the_page_is_valid_and_keeps_an_editor() {
     let policies = policies();
     assert_eq!(
         policies.len(),
-        5,
+        6,
         "the page's examples changed, update this test"
     );
     for policy in &policies {
@@ -169,6 +169,38 @@ fn the_outcome_tables_match_the_check_function() {
         "app.audit",
         "default"
     ));
+}
+
+#[test]
+fn the_delegated_administration_table_matches_the_scope_check() {
+    use fibril_access::{RoleSpec, RuleSpec, ScopeRefusal};
+
+    let policies = policies();
+    let delegated = &policies[4];
+    let role = |line: &str| RoleSpec {
+        allow: vec![RuleSpec::from(line)],
+        deny: Vec::new(),
+    };
+    assert_eq!(
+        delegated.check_role_edit("pat", &role("consume: payments.eu.**")),
+        Ok(())
+    );
+    assert!(matches!(
+        delegated.check_role_edit("pat", &role("consume: billing.**")),
+        Err(ScopeRefusal::OutsideScope { .. })
+    ));
+    for administration in ["settings.view", "*", "access.edit: payments.**"] {
+        assert!(matches!(
+            delegated.check_role_edit("pat", &role(administration)),
+            Err(ScopeRefusal::AdministrationAction { .. })
+        ));
+    }
+    assert!(
+        !delegated
+            .check("pat", Action::AccessEdit, None)
+            .is_allowed()
+    );
+    assert_eq!(delegated.check_role_edit("alice", &role("*")), Ok(()));
 }
 
 #[test]

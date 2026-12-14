@@ -17,7 +17,8 @@ reasoning and the parts still to come.
 | Open subscriptions when the policy changes | Closed if they lost `consume` |
 | Requests forwarded through a public broker | Checked as the client's user, by the public broker and again by the owner |
 | `view`, `read`, `delete`, `purge`, `replay` and the administration actions | Accepted in a policy, not enforced yet |
-| The admin API and dashboard | Not limited by the policy. Protect them with `[admin.auth]` and network access |
+| Changing the policy through the admin API | Enforced: `access.edit`, including delegated administration |
+| The rest of the admin API and the dashboard | Open to the configured admin login and to users who hold every action. Other users are refused |
 
 Two more limits apply for now. A publish or subscribe that creates a queue on
 a standalone broker needs only `publish` or `consume`, not `declare` as well.
@@ -187,6 +188,40 @@ they are. A deny rule in a role of its own makes that a standing rule: add
 | `report-svc` | subscribe to `billing.eu.audit` | refused by `no-audit` |
 | `web-svc` | subscribe to `app.audit` | allowed, it does not hold `no-audit` |
 
+### A team administers its own access
+
+The payments lead may create roles for the payments namespace and hand them
+to people, without being able to touch anyone else's access or grant
+themselves more. `access.edit` with resources is that delegated permission.
+
+```json
+{
+  "roles": {
+    "ops": { "allow": ["*"] },
+    "payments-admin": { "allow": ["access.edit: payments.**"] },
+    "payments-team": { "allow": ["publish, consume, declare: payments.**"] }
+  },
+  "users": {
+    "alice": ["ops"],
+    "pat": ["payments-admin", "payments-team"]
+  }
+}
+```
+
+| `pat` tries to | Result |
+| --- | --- |
+| create a role allowing `consume: payments.eu.**` | allowed |
+| assign that role to a user | allowed |
+| create a role allowing `consume: billing.**` | refused, outside `payments.**` |
+| create a role allowing `settings.view` | refused, an administration action |
+| change the `ops` role | refused, it reaches outside `payments.**` |
+| give someone `payments-admin` | refused, `access.edit` cannot be passed on |
+| replace the whole policy | refused, that needs `access.edit` without resources |
+
+`access.edit` without resources, which `*` includes, is the unscoped form:
+whoever holds it can change anything in the policy, including their own
+roles.
+
 ### Rules as tables
 
 Tools that generate policy can write a rule as a table instead of a line. The
@@ -264,6 +299,97 @@ A refused policy names each mistake:
 
 To turn access control off again, write `"policy": null`. That differs from an
 empty policy, `{}`, which denies everyone.
+
+### Changing one role or one user
+
+Replacing the whole document is right for a script that owns the policy. For
+a single change, edit just that part. These calls need no version: the broker
+applies the change to the latest policy and retries if someone else wrote in
+between, so two people editing different roles never collide.
+
+Create or replace a role:
+
+```sh
+curl -s -X PUT http://localhost:8081/admin/api/access/roles/order-worker \
+  -u alice:"$ALICE_PASSWORD" \
+  -H 'content-type: application/json' \
+  -d '{ "allow": ["consume: orders.**"], "deny": ["consume: orders.internal.**"] }'
+```
+
+Set a user's roles. The list replaces the user's current roles, and an empty
+list removes the user from the policy:
+
+```sh
+curl -s -X PUT http://localhost:8081/admin/api/access/users/fulfilment-svc \
+  -u alice:"$ALICE_PASSWORD" \
+  -H 'content-type: application/json' \
+  -d '{ "roles": ["order-worker"] }'
+```
+
+Delete a role. It must not be assigned to anyone:
+
+```sh
+curl -s -X DELETE http://localhost:8081/admin/api/access/roles/order-worker \
+  -u alice:"$ALICE_PASSWORD"
+```
+
+Each reply is the whole policy after the change. These calls need an existing
+policy and answer 404 `access_not_found` without one.
+
+### Trying a change first
+
+Check a draft without storing it. The reply lists who could edit the policy
+afterwards, or the same errors a write would give:
+
+```sh
+curl -s -X POST http://localhost:8081/admin/api/access/validate \
+  -H 'content-type: application/json' \
+  -d '{ "policy": { "roles": { "ops": { "allow": ["*"] } }, "users": { "alice": ["ops"] } } }'
+```
+
+```json
+{ "valid": true, "root_editors": ["alice"] }
+```
+
+Ask what a user may do, and why. Leave `group` out for the default group, and
+leave `topic` out for an administration action:
+
+```sh
+curl -s -X POST http://localhost:8081/admin/api/access/check \
+  -H 'content-type: application/json' \
+  -d '{ "user": "omar", "action": "consume", "topic": "payroll.salaries" }'
+```
+
+```json
+{
+  "allowed": false,
+  "explanation": "denied by role operator, rule deny 1 (`*: payroll.**`)"
+}
+```
+
+Add a `"policy"` field holding a draft to get the answer that draft would
+give, before saving it.
+
+### Who may change the policy
+
+| Caller | May |
+| --- | --- |
+| The configured admin login (`[admin.auth]`), or anyone when admin auth is off | Everything. It is outside the policy, so it is also the way back in after a mistake |
+| A user holding `access.edit` without resources | Everything in the policy |
+| A user holding `access.edit` on some resources | Create, change, delete and assign roles that stay inside those resources and hold only data actions |
+| Any other user | Read the policy and use the check, nothing else |
+
+Broker users sign in to the admin API with their own name and password, as
+basic auth or on the dashboard login page. They are admitted only while a
+policy is in effect. Without one there is nothing to limit them, so the admin
+API stays with the configured login.
+
+With admin auth off, every caller counts as the configured login. Turn
+`[admin.auth]` on for the policy to mean anything on the admin API.
+
+Outside the access endpoints, the admin API does not yet check action by
+action. Until it does, those routes are open only to the configured login and
+to users who hold every action, and anyone else gets a 403.
 
 ### Rolling it out
 
@@ -345,7 +471,7 @@ Python and `REASON_CODES.forbidden` in TypeScript.
 | `read` | Read stored payloads outside a subscription | not yet |
 | `settings.view`, `settings.edit` | Runtime settings | not yet |
 | `users.edit` | Create, change and remove users | not yet |
-| `access.edit` | Change the policy | counted by the lockout guard only |
+| `access.edit` | Change the policy | yes, on the admin API |
 | `cluster.manage` | Drain, membership and recovery actions | not yet |
 | `attention.note` | Notes on attention items | not yet |
 

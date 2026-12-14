@@ -28,8 +28,8 @@ use tower_http::services::ServeDir;
 
 use crate::{
     auth::{
-        AdminSessions, check_admin_auth, clear_session_cookie_header, session_cookie,
-        session_cookie_header, verify_credentials,
+        AdminCaller, AdminSessions, basic_credentials, clear_session_cookie_header,
+        session_cookie, session_cookie_header, verify_operator,
     },
     routes,
 };
@@ -265,7 +265,36 @@ pub enum AccessPolicyUpdateError {
     Conflict(AccessPolicyView),
     /// The policy would leave nobody able to change it again.
     Lockout(String),
+    /// The caller's `access.edit` does not cover the change.
+    Forbidden(String),
+    /// The role or policy the request names does not exist.
+    NotFound(String),
     Failed(String),
+}
+
+/// A question for the check function: may this user do this, and why.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessCheckRequest {
+    pub user: String,
+    pub action: String,
+    /// Required for data actions, absent for administration actions.
+    #[serde(default)]
+    pub topic: Option<String>,
+    /// Absent means the default group.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// A draft to answer from instead of the stored policy, so an edit can
+    /// be tried before it is saved.
+    #[serde(default)]
+    pub policy: Option<fibril_broker::access::PolicyDocument>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccessCheckResult {
+    pub allowed: bool,
+    /// The rule that decided, in words.
+    pub explanation: String,
 }
 
 /// Admin-side access policy management. The binary implements this over the
@@ -274,12 +303,54 @@ pub enum AccessPolicyUpdateError {
 #[async_trait]
 pub trait AccessAdmin: Send + Sync + 'static {
     async fn policy(&self) -> Result<AccessPolicyView, String>;
-    /// Replace the whole policy. `None` turns access control off.
+    /// Replace the whole policy. `None` turns access control off. A user
+    /// caller needs `access.edit` without a resource.
     async fn replace_policy(
         &self,
+        caller: &AdminCaller,
         expected_version: u64,
         policy: Option<fibril_broker::access::PolicyDocument>,
     ) -> Result<AccessPolicyView, AccessPolicyUpdateError>;
+    /// Check a draft exactly as a write would, without storing it. Returns
+    /// the users who could edit the policy afterwards.
+    async fn validate_policy(
+        &self,
+        policy: Option<&fibril_broker::access::PolicyDocument>,
+    ) -> Result<Vec<String>, AccessPolicyUpdateError>;
+    /// Create or replace one role. A delegated administrator may do so when
+    /// the role, before and after, stays inside the resources they
+    /// administer.
+    async fn put_role(
+        &self,
+        caller: &AdminCaller,
+        role: &str,
+        spec: fibril_broker::access::RoleSpec,
+    ) -> Result<AccessPolicyView, AccessPolicyUpdateError>;
+    async fn delete_role(
+        &self,
+        caller: &AdminCaller,
+        role: &str,
+    ) -> Result<AccessPolicyView, AccessPolicyUpdateError>;
+    /// Set the roles of one user. An empty list removes the user from the
+    /// policy. A delegated administrator may add or remove only roles
+    /// inside the resources they administer.
+    async fn set_user_roles(
+        &self,
+        caller: &AdminCaller,
+        user: &str,
+        roles: Vec<String>,
+    ) -> Result<AccessPolicyView, AccessPolicyUpdateError>;
+    async fn check(
+        &self,
+        request: AccessCheckRequest,
+    ) -> Result<AccessCheckResult, AccessPolicyUpdateError>;
+    /// Whether the credentials belong to a broker user who may use the admin
+    /// API. Users are admitted only while a policy is in effect. Without
+    /// one there is nothing to limit them, and the admin API stays with the
+    /// configured admin login as before.
+    async fn authenticate_user(&self, username: &str, password: &str) -> bool;
+    /// Whether the user holds every action without a resource limit.
+    async fn is_full_administrator(&self, user: &str) -> bool;
 }
 
 pub struct AdminConfig {
@@ -482,6 +553,54 @@ impl AdminServer {
     pub fn with_users(mut self, users: Arc<dyn UserAdmin>) -> Self {
         self.users = Some(users);
         self
+    }
+
+    /// Identify the caller of a request, or refuse it with 401.
+    pub(crate) async fn caller(&self, headers: &HeaderMap) -> Result<AdminCaller, StatusCode> {
+        if self.config.auth.is_none() {
+            return Ok(AdminCaller::Operator);
+        }
+        if let Some((username, password)) = basic_credentials(headers) {
+            return self
+                .login(&username, &password)
+                .await
+                .ok_or(StatusCode::UNAUTHORIZED);
+        }
+        session_cookie(headers)
+            .and_then(|token| self.sessions.get(token))
+            .ok_or(StatusCode::UNAUTHORIZED)
+    }
+
+    /// Who the credentials are: the configured admin login, a broker user
+    /// the access policy admits, or nobody.
+    pub(crate) async fn login(&self, username: &str, password: &str) -> Option<AdminCaller> {
+        let Some(auth) = &self.config.auth else {
+            return Some(AdminCaller::Operator);
+        };
+        if verify_operator(auth, username, password).await {
+            return Some(AdminCaller::Operator);
+        }
+        match &self.access {
+            Some(access) if access.authenticate_user(username, password).await => {
+                Some(AdminCaller::User(username.to_string()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Admit a request to a route that the access policy does not cover
+    /// action by action yet. Such routes are open to the operator and to
+    /// users who hold every action. A user with less is refused with 403,
+    /// so admitting broker users to the admin API never gives one of them
+    /// more than their roles allow.
+    pub(crate) async fn authorize(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+        match self.caller(headers).await? {
+            AdminCaller::Operator => Ok(()),
+            AdminCaller::User(user) => match &self.access {
+                Some(access) if access.is_full_administrator(&user).await => Ok(()),
+                _ => Err(StatusCode::FORBIDDEN),
+            },
+        }
     }
 
     /// Attach the access policy surface for `/admin/api/access`.
@@ -791,6 +910,22 @@ impl AdminServer {
                 get(routes::access_policy).put(routes::replace_access_policy),
             )
             .route(
+                "/admin/api/access/validate",
+                axum::routing::post(routes::validate_access_policy),
+            )
+            .route(
+                "/admin/api/access/check",
+                axum::routing::post(routes::check_access),
+            )
+            .route(
+                "/admin/api/access/roles/{role}",
+                axum::routing::put(routes::put_access_role).delete(routes::delete_access_role),
+            )
+            .route(
+                "/admin/api/access/users/{user}",
+                axum::routing::put(routes::set_access_user_roles),
+            )
+            .route(
                 "/admin/api/global-dlq",
                 get(routes::global_dlq).put(routes::update_global_dlq),
             )
@@ -844,7 +979,8 @@ async fn not_found() -> impl IntoResponse {
 }
 
 async fn page_auth(server: &AdminServer, headers: &HeaderMap) -> Result<(), Redirect> {
-    check_admin_auth(headers, &server.config.auth, &server.sessions)
+    server
+        .authorize(headers)
         .await
         .map_err(|_| Redirect::to("/login"))
 }
@@ -1032,8 +1168,8 @@ async fn login_submit(
     State(server): State<Arc<AdminServer>>,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    if verify_credentials(&server.config.auth, &form.username, &form.password).await {
-        let token = server.sessions.create();
+    if let Some(caller) = server.login(&form.username, &form.password).await {
+        let token = server.sessions.create(caller);
         return (
             StatusCode::SEE_OTHER,
             [(header::SET_COOKIE, session_cookie_header(&token))],

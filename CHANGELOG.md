@@ -152,9 +152,20 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   that decided. A policy change applies to open connections, and a
   subscription that lost its `consume` closes with the new reason code 25
   (`Forbidden`), which all five clients treat as a final close. While no
-  policy is set nothing is checked. The admin API and dashboard are not
-  limited by the policy yet. See the
+  policy is set nothing is checked. See the
   [access control guide](https://fibril.sh/deployment/access-control/).
+
+- Access policy editing through the admin API. `PUT` and `DELETE
+  /admin/api/access/roles/{role}` and `PUT /admin/api/access/users/{user}`
+  change one role or one user's roles without a version, `POST
+  /admin/api/access/validate` checks a draft without storing it, and `POST
+  /admin/api/access/check` answers whether a user may do something and why.
+  Changing the policy needs `access.edit`: without resources for anything,
+  or on some resources for delegated administration of roles that stay
+  inside them. While a policy is in effect, broker users can sign in to the
+  admin API and the dashboard with their own password. Routes outside the
+  access API are open to them only if they hold every action. The configured
+  admin login stays outside the policy.
 
 - Replicated durable streams fail over without an operator. When a stream's
   owner is lost, the recovery worker on the coordination leader seals the

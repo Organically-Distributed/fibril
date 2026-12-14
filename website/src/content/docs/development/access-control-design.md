@@ -7,7 +7,9 @@ This design is partly implemented. Steps 1 to 3 of the
 [implementation order](#implementation-order) exist: the policy library
 (`fibril-access`), the cluster document with `GET` and `PUT /admin/api/access`,
 and enforcement of `publish`, `consume` and `declare` on client connections.
-The admin API and dashboard are not limited by the policy yet.
+On the admin API, changing the policy is enforced with `access.edit`,
+including delegated administration. The other admin routes are not checked
+action by action yet.
 [Access control](/deployment/access-control/) is the operator guide, with
 examples. The policy is a cluster document. The `seed` and `file` sources
 wait for [configuration sources](/development/config-sources/). Identity for
@@ -302,10 +304,33 @@ coordination and copied into each node's global store. It has its own version
 for compare-and-swap edits. Its source is `cluster`, `seed` or `file`, as for
 the other documents. Only `cluster` exists so far.
 
-The API replaces the whole document: `PUT /admin/api/access` takes
+`PUT /admin/api/access` replaces the whole document. It takes
 `{ "expected_version": 3, "policy": { ... } }` and answers 409 with the
 current policy when the version is stale. A standalone broker that joins a
 cluster publishes its policy once if the cluster has none.
+
+Single changes have their own routes, which need no version and retry
+internally on a concurrent write: `PUT` and `DELETE
+/admin/api/access/roles/{role}` and `PUT /admin/api/access/users/{user}`.
+They exist for two reasons. A delegated administrator cannot be allowed to
+replace the whole document, and two people editing different roles should not
+collide. `POST /admin/api/access/validate` checks a draft without storing it,
+and `POST /admin/api/access/check` answers whether a user may do something and
+why, from the stored policy or a draft.
+
+### Who the admin API caller is
+
+The admin API has two kinds of caller. The configured admin login
+(`[admin.auth]`), or anyone when admin auth is off, is outside the policy. Its
+credential lives in the node's own configuration, so it works whatever the
+policy says and is the way back in after a mistake. A broker user signs in
+with their own name and password and is limited by the policy.
+
+Broker users are admitted only while a policy is in effect. With none, every
+authenticated user may do everything, so admitting them would hand the whole
+admin API to every service account. Until every admin route maps to an action,
+routes outside the access API are open to a user only if that user holds every
+action, so admitting users never gives one of them more than their roles.
 
 ## Implementation order
 
