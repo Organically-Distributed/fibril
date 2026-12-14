@@ -829,6 +829,7 @@ impl AdminServer {
             .route("/admin/queue", get(queue_detail_page))
             .route("/admin/dlq", get(dlq_page))
             .route("/admin/security", get(security_page))
+            .route("/admin/access", get(access_page))
             .route("/admin/streams", get(streams_page))
             .route("/admin/messages", get(messages_page))
             .route("/admin/diagnostics", get(diagnostics_page))
@@ -979,10 +980,16 @@ async fn not_found() -> impl IntoResponse {
 }
 
 async fn page_auth(server: &AdminServer, headers: &HeaderMap) -> Result<(), Redirect> {
-    server
-        .authorize(headers)
-        .await
-        .map_err(|_| Redirect::to("/login"))
+    server.authorize(headers).await.map_err(|status| {
+        // A signed-in user without every action is sent to the one page
+        // open to them. Sending them to the login form would loop, since
+        // their credentials are valid.
+        if status == StatusCode::FORBIDDEN {
+            Redirect::to("/admin/access")
+        } else {
+            Redirect::to("/login")
+        }
+    })
 }
 
 async fn overview_page(
@@ -1056,6 +1063,29 @@ async fn security_page(
         page: "security",
         title: "Security",
         auth_enabled: server.config.auth.is_some(),
+    }))
+}
+
+/// The access policy: roles, their assignment to users, and a check box.
+/// Open to every identified caller, because a delegated administrator holds
+/// `access.edit` on some resources and little else. The API behind the page
+/// decides what each caller may change.
+async fn access_page(
+    State(server): State<Arc<AdminServer>>,
+    headers: HeaderMap,
+) -> Result<Html<String>, Redirect> {
+    let caller = server
+        .caller(&headers)
+        .await
+        .map_err(|_| Redirect::to("/login"))?;
+    Ok(render(AccessPage {
+        page: "access",
+        title: "Access",
+        auth_enabled: server.config.auth.is_some(),
+        caller: match caller {
+            AdminCaller::Operator => String::new(),
+            AdminCaller::User(name) => name,
+        },
     }))
 }
 
@@ -1262,6 +1292,16 @@ struct SecurityPage {
     page: &'static str,
     title: &'static str,
     auth_enabled: bool,
+}
+
+#[derive(Template)]
+#[template(path = "pages/access.html")]
+struct AccessPage {
+    page: &'static str,
+    title: &'static str,
+    auth_enabled: bool,
+    /// The signed-in broker user, empty for the configured admin login.
+    caller: String,
 }
 
 #[derive(Template)]
@@ -3136,6 +3176,27 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(body.contains("Admin users"), "users card present");
         assert!(body.contains("tls-body"), "transport card present");
+    }
+
+    #[tokio::test]
+    async fn access_page_renders() {
+        let server = test_server(RuntimeSettingsLocks::default()).await;
+        let app = AdminServer::router(server);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/access")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("role-rows"), "roles card present");
+        assert!(body.contains("check-run"), "check box present");
     }
 
     #[tokio::test]

@@ -8,8 +8,9 @@ This design is partly implemented. Steps 1 to 3 of the
 (`fibril-access`), the cluster document with `GET` and `PUT /admin/api/access`,
 and enforcement of `publish`, `consume` and `declare` on client connections.
 On the admin API, changing the policy is enforced with `access.edit`,
-including delegated administration. The other admin routes are not checked
-action by action yet.
+including delegated administration, and the dashboard has an Access page
+for editing roles and assignments and for checking a draft before saving it.
+The other admin routes are not checked action by action yet.
 [Access control](/deployment/access-control/) is the operator guide, with
 examples. The policy is a cluster document. The `seed` and `file` sources
 wait for [configuration sources](/development/config-sources/). Identity for

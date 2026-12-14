@@ -167,6 +167,15 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   access API are open to them only if they hold every action. The configured
   admin login stays outside the policy.
 
+- Access page in the admin dashboard. It lists roles and the users holding
+  them, edits one role or one user's roles, and holds the whole policy as
+  JSON for the first policy and for turning access control off. A check box
+  answers whether a user may do something and which rule decides, from the
+  saved policy or from the unsaved edits on the page, and every form can be
+  validated without saving. A signed-in user whose roles do not cover the
+  rest of the dashboard is sent to this page instead of back to the login
+  form.
+
 - Replicated durable streams fail over without an operator. When a stream's
   owner is lost, the recovery worker on the coordination leader seals the
   surviving copies at the next epoch, needs `E - W + 1` of them, promotes the

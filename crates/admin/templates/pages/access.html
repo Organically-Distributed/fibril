@@ -1,0 +1,610 @@
+{% extends "layout.html" %}
+{% block content %}
+<h4 class="metrics-header">Access</h4>
+<p class="page-desc">Who may do what on this broker. A role is a list of
+  allow and deny rules, a user holds one or more roles, and a deny rule wins
+  over an allow rule. Changes apply to open connections within moments.</p>
+
+<section class="overview-panel" aria-label="Policy status" id="access-root" data-caller="{{ caller }}">
+  <div class="access-status">
+    <span id="access-state" class="chip-plain">loading</span>
+    <span id="access-editors" class="access-chips"></span>
+  </div>
+  <p class="queue-group-note" id="access-note" hidden></p>
+  <div class="settings-actions" id="access-start-row" hidden>
+    <button class="btn btn-primary" id="access-start" type="button">Start a policy</button>
+    <span class="queue-group-note">Fills the document editor below with a
+      first policy. Nothing changes until it is saved.</span>
+  </div>
+</section>
+
+<div class="overview-two access-two">
+  <section class="overview-panel" aria-label="Roles">
+    <div class="overview-panel-heading">
+      <h5>Roles</h5>
+      <p>One rule per line: actions, then a colon and the topics they apply to.</p>
+    </div>
+    <div class="queue-table-wrap">
+      <table class="table table-compact metric-table">
+        <thead>
+          <tr><th>Role</th><th>Allow</th><th>Deny</th><th>Users</th><th></th></tr>
+        </thead>
+        <tbody id="role-rows"></tbody>
+      </table>
+    </div>
+    <p class="queue-group-note" id="roles-note" hidden>No roles yet.</p>
+
+    <div class="access-form">
+      <label class="settings-field">
+        <span class="settings-label">Role name</span>
+        <input id="role-name" autocomplete="off" spellcheck="false" placeholder="orders-writer">
+      </label>
+      <label class="settings-field">
+        <span class="settings-label">Allow</span>
+        <textarea id="role-allow" class="mono" rows="4" spellcheck="false"
+          placeholder="publish, declare: orders.**&#10;view"></textarea>
+      </label>
+      <label class="settings-field">
+        <span class="settings-label">Deny</span>
+        <textarea id="role-deny" class="mono" rows="2" spellcheck="false"
+          placeholder="*: orders.audit.**"></textarea>
+      </label>
+      <div class="settings-actions">
+        <button class="btn btn-primary" id="role-save" type="button">Save role</button>
+        <button class="btn" id="role-try" type="button">Check without saving</button>
+        <button class="btn" id="role-clear" type="button">Clear</button>
+      </div>
+      <p id="role-message" class="op-message"></p>
+    </div>
+  </section>
+
+  <section class="overview-panel" aria-label="Users">
+    <div class="overview-panel-heading">
+      <h5>Users</h5>
+      <p>A user without roles is refused everything while a policy is in effect.</p>
+    </div>
+    <div class="queue-table-wrap">
+      <table class="table table-compact metric-table">
+        <thead>
+          <tr><th>User</th><th>Roles</th><th></th></tr>
+        </thead>
+        <tbody id="access-user-rows"></tbody>
+      </table>
+    </div>
+    <p class="queue-group-note" id="access-users-note" hidden>No users in the policy.</p>
+
+    <div class="access-form">
+      <label class="settings-field">
+        <span class="settings-label">User</span>
+        <input id="access-user-name" list="access-user-list" autocomplete="off" spellcheck="false">
+        <datalist id="access-user-list"></datalist>
+      </label>
+      <div class="settings-field">
+        <span class="settings-label">Roles</span>
+        <div id="access-user-roles" class="access-role-picks"></div>
+      </div>
+      <div class="settings-actions">
+        <button class="btn btn-primary" id="access-user-save" type="button">Save roles</button>
+        <button class="btn" id="access-user-clear" type="button">Clear</button>
+      </div>
+      <p id="access-user-message" class="op-message"></p>
+    </div>
+  </section>
+</div>
+
+<section class="overview-panel" aria-label="Check">
+  <div class="overview-panel-heading">
+    <h5>Check</h5>
+    <p>Ask what a user may do and which rule decides. The answer can come
+      from the saved policy or from the unsaved edits on this page.</p>
+  </div>
+  <div class="settings-inline-form">
+    <label class="settings-field">
+      <span class="settings-label">User</span>
+      <input id="check-user" list="access-user-list" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="settings-field">
+      <span class="settings-label">Action</span>
+      <select id="check-action"></select>
+    </label>
+    <label class="settings-field" id="check-topic-field">
+      <span class="settings-label">Topic</span>
+      <input id="check-topic" autocomplete="off" spellcheck="false" placeholder="orders.eu">
+    </label>
+    <label class="settings-field" id="check-group-field">
+      <span class="settings-label">Group</span>
+      <input id="check-group" autocomplete="off" spellcheck="false" placeholder="default">
+    </label>
+    <label class="settings-field">
+      <span class="settings-label">Answer from</span>
+      <select id="check-source">
+        <option value="saved">Saved policy</option>
+        <option value="draft">Unsaved edits</option>
+      </select>
+    </label>
+    <button class="btn btn-primary" id="check-run" type="button">Check</button>
+  </div>
+  <p class="queue-group-note" id="check-draft-note"></p>
+  <p id="check-result" class="access-result"></p>
+</section>
+
+<section class="overview-panel" aria-label="Whole document">
+  <details id="doc-details">
+    <summary class="access-summary">Whole document</summary>
+    <div class="overview-panel-heading" style="margin-top:8px">
+      <p>The policy as JSON, the same form the API takes. Saving replaces
+        every role and assignment at once and needs
+        <span class="mono">access.edit</span> without a resource limit.</p>
+    </div>
+    <textarea id="doc-text" class="mono access-doc" rows="16" spellcheck="false"></textarea>
+    <div class="settings-actions">
+      <button class="btn btn-primary" id="doc-save" type="button">Save document</button>
+      <button class="btn" id="doc-try" type="button">Check without saving</button>
+      <button class="btn" id="doc-reset" type="button">Reload saved</button>
+      <button class="btn btn-warning" id="doc-off" type="button">Turn access control off</button>
+    </div>
+    <p id="doc-message" class="op-message"></p>
+  </details>
+</section>
+
+<script src="/static/js/api.js"></script>
+<script src="/static/js/admin.js"></script>
+<script src="/static/js/access-policy.js"></script>
+<script>
+const pageActive = window.__capturePage();
+const $ = (id) => document.getElementById(id);
+const signedInUser = $("access-root").dataset.caller || "";
+
+// The last policy read from the broker. Forms are filled from it on demand
+// and never overwritten by the periodic refresh.
+let view = { version: 0, policy: null, root_editors: [] };
+let knownUsers = null;
+let docDirty = false;
+let docLoadedVersion = null;
+
+async function send(method, path, body) {
+  let response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers: body === undefined ? {} : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    window.__fibrilLastFail = Date.now();
+    return { ok: false, status: 0, data: null };
+  }
+  window.__fibrilLastOk = Date.now();
+  let data = null;
+  try { data = await response.json(); } catch { data = null; }
+  return { ok: response.ok, status: response.status, data };
+}
+
+// Every problem on its own line: a policy with several mistakes is fixed in
+// one pass instead of one save per mistake.
+function failureText(result, what) {
+  const { status, data } = result;
+  if (status === 0) return `${what} failed: the broker did not answer.`;
+  if (status === 409) return `${what} failed: the policy changed in the meantime. The page now shows the new version.`;
+  if (Array.isArray(data?.problems)) return `${what} refused:\n` + data.problems.map((p) => `- ${p}`).join("\n");
+  if (data?.message) return `${what} refused: ${data.message}`;
+  if (status === 401) return `${what} failed: the session has ended, sign in again.`;
+  return `${what} failed: HTTP ${status}`;
+}
+
+function show(id, text, tone) {
+  const el = $(id);
+  el.textContent = text;
+  el.dataset.tone = tone || "";
+}
+
+function chips(items, cls) {
+  return items.map((item) => `<span class="${cls}">${escapeHtml(item)}</span>`).join(" ");
+}
+
+function ruleCell(rules) {
+  if (!rules || !rules.length) return '<span class="message-muted">-</span>';
+  return rules.map((rule) => `<div class="mono access-rule">${escapeHtml(accessRuleLine(rule))}</div>`).join("");
+}
+
+function renderStatus() {
+  const off = view.policy === null;
+  const state = $("access-state");
+  state.className = off ? "chip-warn" : "chip-ok";
+  state.textContent = off ? "access control is off" : `policy version ${view.version}`;
+  $("access-editors").innerHTML = off || !view.root_editors.length
+    ? ""
+    : `<span class="message-muted">may change everything:</span> ${chips(view.root_editors, "chip-group")}`;
+  const note = $("access-note");
+  note.hidden = !off;
+  note.textContent = off
+    ? "No policy is stored, so every user may do everything. Saving a policy turns enforcement on for all nodes."
+    : "";
+  $("access-start-row").hidden = !off;
+  $("doc-off").hidden = off;
+}
+
+function renderRoles() {
+  const roles = Object.entries(view.policy?.roles || {});
+  $("roles-note").hidden = roles.length > 0;
+  $("role-rows").innerHTML = roles.map(([name, spec]) => {
+    const users = accessUsersOfRole(view.policy, name);
+    return `<tr>
+      <td class="mono">${escapeHtml(name)}</td>
+      <td>${ruleCell(spec.allow)}</td>
+      <td>${ruleCell(spec.deny)}</td>
+      <td>${users.length ? escapeHtml(users.join(", ")) : '<span class="message-muted">none</span>'}</td>
+      <td class="text-right access-row-actions">
+        <button class="btn btn-sm role-edit" data-role="${escapeHtml(name)}" type="button">Edit</button>
+        <button class="btn btn-sm btn-warning role-del" data-role="${escapeHtml(name)}" type="button">Delete</button>
+      </td>
+    </tr>`;
+  }).join("");
+  document.querySelectorAll(".role-edit").forEach((btn) => {
+    btn.addEventListener("click", () => loadRole(btn.dataset.role));
+  });
+  document.querySelectorAll(".role-del").forEach((btn) => {
+    btn.addEventListener("click", () => deleteRole(btn.dataset.role));
+  });
+}
+
+function renderUsers() {
+  const assigned = view.policy?.users || {};
+  const names = new Set(Object.keys(assigned));
+  const exists = knownUsers ? new Set(knownUsers) : null;
+  // Users the broker knows but the policy does not mention are listed too:
+  // under a policy they are refused everything, which is easy to overlook.
+  if (exists && view.policy) for (const name of exists) names.add(name);
+  const rows = [...names].sort();
+  $("access-users-note").hidden = rows.length > 0;
+  $("access-user-rows").innerHTML = rows.map((name) => {
+    const roles = assigned[name] || [];
+    const missing = exists && !exists.has(name)
+      ? ' <span class="chip-warn" title="The policy names this user, but the broker has no such user.">no such user</span>'
+      : "";
+    return `<tr>
+      <td class="mono">${escapeHtml(name)}${missing}</td>
+      <td>${roles.length ? chips(roles, "chip-plain") : '<span class="chip-bad">no roles</span>'}</td>
+      <td class="text-right"><button class="btn btn-sm user-edit" data-user="${escapeHtml(name)}" type="button">Edit</button></td>
+    </tr>`;
+  }).join("");
+  document.querySelectorAll(".user-edit").forEach((btn) => {
+    btn.addEventListener("click", () => loadUser(btn.dataset.user));
+  });
+  // Suggestions cover every broker user, also while no policy is stored.
+  const suggestions = [...new Set([...rows, ...(knownUsers || [])])].sort();
+  $("access-user-list").innerHTML = suggestions.map((name) => `<option value="${escapeHtml(name)}">`).join("");
+}
+
+// Rebuilt on every refresh so a role created elsewhere becomes selectable.
+// Ticks the operator has already made are carried over.
+function renderRolePicks(selected) {
+  const box = $("access-user-roles");
+  const picked = new Set(selected || pickedRoles());
+  const roles = Object.keys(view.policy?.roles || {});
+  box.innerHTML = roles.length
+    ? roles.map((role) => `<label class="access-pick"><input type="checkbox" value="${escapeHtml(role)}"${picked.has(role) ? " checked" : ""}> <span class="mono">${escapeHtml(role)}</span></label>`).join("")
+    : '<span class="message-muted">Create a role first.</span>';
+}
+
+function pickedRoles() {
+  return [...document.querySelectorAll("#access-user-roles input:checked")].map((input) => input.value);
+}
+
+function loadRole(name) {
+  const spec = view.policy?.roles?.[name] || {};
+  $("role-name").value = name;
+  $("role-allow").value = accessRulesText(spec.allow);
+  $("role-deny").value = accessRulesText(spec.deny);
+  show("role-message", "");
+  $("role-name").scrollIntoView({ block: "nearest" });
+  describeDraft();
+}
+
+function loadUser(name) {
+  $("access-user-name").value = name;
+  renderRolePicks(view.policy?.users?.[name] || []);
+  show("access-user-message", "");
+  if (!$("check-user").value) $("check-user").value = name;
+  describeDraft();
+}
+
+function roleDraft() {
+  const name = $("role-name").value.trim();
+  if (!name) return null;
+  return { name, spec: accessRoleSpec($("role-allow").value, $("role-deny").value) };
+}
+
+function userDraft() {
+  const name = $("access-user-name").value.trim();
+  if (!name) return null;
+  return { name, roles: pickedRoles() };
+}
+
+function parsedDoc() {
+  const text = $("doc-text").value.trim();
+  if (!text || text === "null") return { policy: null };
+  try {
+    return { policy: JSON.parse(text) };
+  } catch (err) {
+    return { error: `The document is not valid JSON: ${err.message}` };
+  }
+}
+
+// What "Unsaved edits" means for the check box. An edited document replaces
+// the saved policy as the base, and the role and user forms apply on top.
+function draft() {
+  const parts = [];
+  let base = view.policy;
+  if (docDirty) {
+    const parsed = parsedDoc();
+    if (parsed.error) return { error: parsed.error };
+    base = parsed.policy;
+    parts.push("the document editor");
+  }
+  let policy = accessCopy(base);
+  const role = roleDraft();
+  if (role) {
+    policy = accessWithRole(policy, role.name, role.spec);
+    parts.push(`role ${role.name}`);
+  }
+  const user = userDraft();
+  if (user) {
+    policy = accessWithUser(policy, user.name, user.roles);
+    parts.push(`roles of ${user.name}`);
+  }
+  if (!parts.length) return { policy: base, parts };
+  return { policy, parts };
+}
+
+function describeDraft() {
+  const note = $("check-draft-note");
+  if ($("check-source").value !== "draft") {
+    note.textContent = "";
+    return;
+  }
+  const current = draft();
+  note.textContent = current.error
+    ? current.error
+    : current.parts.length
+      ? `Unsaved edits in use: ${current.parts.join(", ")}.`
+      : "Nothing on this page is being edited, so the answer matches the saved policy.";
+}
+
+function fillDoc() {
+  $("doc-text").value = view.policy === null ? "null" : JSON.stringify(view.policy, null, 2);
+  docDirty = false;
+  docLoadedVersion = view.version;
+}
+
+function adopt(next) {
+  view = next;
+  renderStatus();
+  renderRoles();
+  renderUsers();
+  renderRolePicks();
+  if (!docDirty) fillDoc();
+  describeDraft();
+}
+
+async function refresh() {
+  if (!pageActive()) return;
+  const [policy, users] = await Promise.all([
+    api("/admin/api/access").catch(() => null),
+    // The user list is open only to callers who hold every action. Without
+    // it the page still works, minus the "no such user" hints.
+    api("/admin/api/users").catch(() => null),
+  ]);
+  if (!pageActive()) return;
+  knownUsers = Array.isArray(users) ? users.map((u) => u.username) : null;
+  if (!policy) {
+    const state = $("access-state");
+    state.className = "chip-bad";
+    state.textContent = "policy unavailable";
+    return;
+  }
+  adopt(policy);
+}
+
+// A write returns the new policy, and a conflict returns the current one.
+// Either way the page moves to what the broker now holds.
+function settle(result) {
+  if ((result.ok || result.status === 409) && result.data && "version" in result.data) {
+    adopt(result.data);
+  }
+}
+
+async function tryPolicy(policy, messageId) {
+  const result = await send("POST", "/admin/api/access/validate", { policy });
+  if (!pageActive()) return;
+  if (!result.ok) {
+    show(messageId, failureText(result, "Check"), "bad");
+    return;
+  }
+  const editors = result.data?.root_editors || [];
+  show(messageId, policy === null
+    ? "Valid. Saving would turn access control off."
+    : `Valid. After saving, these users could change everything: ${editors.join(", ") || "none"}.`, "ok");
+}
+
+$("role-save").addEventListener("click", async () => {
+  if (!pageActive()) return;
+  const role = roleDraft();
+  if (!role) return show("role-message", "Enter a role name.", "bad");
+  const result = await send("PUT", `/admin/api/access/roles/${encodeURIComponent(role.name)}`, role.spec);
+  if (!pageActive()) return;
+  settle(result);
+  show("role-message", result.ok ? `Saved role ${role.name}.` : failureText(result, "Save"), result.ok ? "ok" : "bad");
+});
+
+$("role-try").addEventListener("click", async () => {
+  if (!pageActive()) return;
+  const role = roleDraft();
+  if (!role) return show("role-message", "Enter a role name.", "bad");
+  await tryPolicy(accessWithRole(view.policy, role.name, role.spec), "role-message");
+});
+
+$("role-clear").addEventListener("click", () => {
+  for (const id of ["role-name", "role-allow", "role-deny"]) $(id).value = "";
+  show("role-message", "");
+  describeDraft();
+});
+
+async function deleteRole(name) {
+  if (!pageActive()) return;
+  const users = accessUsersOfRole(view.policy, name);
+  const held = users.length ? ` It is held by ${users.join(", ")}, who lose what it grants.` : "";
+  if (!confirm(`Delete role "${name}"?${held}`)) return;
+  const result = await send("DELETE", `/admin/api/access/roles/${encodeURIComponent(name)}`);
+  if (!pageActive()) return;
+  settle(result);
+  show("role-message", result.ok ? `Deleted role ${name}.` : failureText(result, "Delete"), result.ok ? "ok" : "bad");
+}
+
+$("access-user-save").addEventListener("click", async () => {
+  if (!pageActive()) return;
+  const user = userDraft();
+  if (!user) return show("access-user-message", "Enter a user name.", "bad");
+  if (!user.roles.length && !confirm(`Remove every role from "${user.name}"? Under the policy they are then refused everything.`)) return;
+  const result = await send("PUT", `/admin/api/access/users/${encodeURIComponent(user.name)}`, { roles: user.roles });
+  if (!pageActive()) return;
+  settle(result);
+  show("access-user-message",
+    result.ok ? `Saved roles of ${user.name}.` : failureText(result, "Save"), result.ok ? "ok" : "bad");
+});
+
+$("access-user-clear").addEventListener("click", () => {
+  $("access-user-name").value = "";
+  renderRolePicks([]);
+  show("access-user-message", "");
+  describeDraft();
+});
+
+$("check-run").addEventListener("click", async () => {
+  if (!pageActive()) return;
+  const el = $("check-result");
+  const user = $("check-user").value.trim();
+  const action = $("check-action").value;
+  const request = { user, action };
+  if (!user) {
+    el.innerHTML = '<span class="chip-bad">missing</span> Enter a user.';
+    return;
+  }
+  if (accessIsDataAction(action)) {
+    const topic = $("check-topic").value.trim();
+    if (!topic) {
+      el.innerHTML = '<span class="chip-bad">missing</span> Enter a topic.';
+      return;
+    }
+    request.topic = topic;
+    const group = $("check-group").value.trim();
+    if (group) request.group = group;
+  }
+  if ($("check-source").value === "draft") {
+    const current = draft();
+    if (current.error) {
+      el.innerHTML = `<span class="chip-bad">invalid</span> ${escapeHtml(current.error)}`;
+      return;
+    }
+    if (current.policy === null) {
+      el.innerHTML = '<span class="chip-ok">allowed</span> The unsaved edits leave access control off, so everything is allowed.';
+      return;
+    }
+    request.policy = current.policy;
+  }
+  const result = await send("POST", "/admin/api/access/check", request);
+  if (!pageActive()) return;
+  if (!result.ok) {
+    el.innerHTML = `<span class="chip-bad">error</span> <span class="access-pre">${escapeHtml(failureText(result, "Check"))}</span>`;
+    return;
+  }
+  el.innerHTML = `<span class="${result.data.allowed ? "chip-ok" : "chip-bad"}">${result.data.allowed ? "allowed" : "refused"}</span> ${escapeHtml(result.data.explanation)}`;
+});
+
+function syncCheckFields() {
+  const data = accessIsDataAction($("check-action").value);
+  $("check-topic-field").hidden = !data;
+  $("check-group-field").hidden = !data;
+}
+
+$("check-action").innerHTML =
+  `<optgroup label="Data">${ACCESS_DATA_ACTIONS.map((a) => `<option>${a}</option>`).join("")}</optgroup>` +
+  `<optgroup label="Administration">${ACCESS_ADMIN_ACTIONS.map((a) => `<option>${a}</option>`).join("")}</optgroup>`;
+$("check-action").addEventListener("change", syncCheckFields);
+$("check-source").addEventListener("change", describeDraft);
+for (const id of ["role-name", "role-allow", "role-deny", "access-user-name"]) {
+  $(id).addEventListener("input", describeDraft);
+}
+$("access-user-roles").addEventListener("change", describeDraft);
+
+$("doc-text").addEventListener("input", () => {
+  docDirty = true;
+  describeDraft();
+});
+
+$("doc-try").addEventListener("click", async () => {
+  if (!pageActive()) return;
+  const parsed = parsedDoc();
+  if (parsed.error) return show("doc-message", parsed.error, "bad");
+  await tryPolicy(parsed.policy, "doc-message");
+});
+
+async function replacePolicy(policy, done) {
+  // The version the editor text was taken from, not the latest one seen:
+  // a document edited across someone else's change must be refused.
+  const result = await send("PUT", "/admin/api/access", {
+    expected_version: docLoadedVersion ?? view.version,
+    policy,
+  });
+  if (!pageActive()) return;
+  if (result.ok) docDirty = false;
+  settle(result);
+  show("doc-message", result.ok
+    ? done
+    : result.status === 409
+      ? "Save refused: the policy changed since this text was loaded. Reload the saved policy and apply the edit again."
+      : failureText(result, "Save"), result.ok ? "ok" : "bad");
+}
+
+$("doc-save").addEventListener("click", async () => {
+  if (!pageActive()) return;
+  const parsed = parsedDoc();
+  if (parsed.error) return show("doc-message", parsed.error, "bad");
+  if (parsed.policy === null) return show("doc-message", 'An empty document turns access control off. Use "Turn access control off" for that.', "bad");
+  if (view.policy === null && !confirm("Save this policy? Enforcement starts on all nodes, and users without a role are refused.")) return;
+  await replacePolicy(parsed.policy, "Saved the document.");
+});
+
+$("doc-reset").addEventListener("click", () => {
+  fillDoc();
+  show("doc-message", "");
+  describeDraft();
+});
+
+$("doc-off").addEventListener("click", async () => {
+  if (!pageActive()) return;
+  if (!confirm("Turn access control off? The policy is removed and every user may do everything.")) return;
+  docLoadedVersion = view.version;
+  await replacePolicy(null, "Access control is off.");
+});
+
+$("access-start").addEventListener("click", () => {
+  // The signed-in user when there is one, else the only broker user. With
+  // several users the choice is left to the operator.
+  const owner = signedInUser || (knownUsers && knownUsers.length === 1 ? knownUsers[0] : "");
+  $("doc-text").value = JSON.stringify(accessStarterPolicy(owner), null, 2);
+  docDirty = true;
+  docLoadedVersion = view.version;
+  $("doc-details").open = true;
+  show("doc-message", owner
+    ? `A first policy with ${owner} in full control. Add roles and users, then save.`
+    : 'A first policy with one role. Put at least one user under "users" with the admin role before saving.');
+  $("doc-text").scrollIntoView({ block: "nearest" });
+  describeDraft();
+});
+
+syncCheckFields();
+autoRefresh(refresh, 10000);
+refresh();
+</script>
+{% endblock %}

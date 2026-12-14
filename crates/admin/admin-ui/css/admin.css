@@ -2539,3 +2539,99 @@ html[data-theme="light"][data-flavor="carotene"] {
 .recovery-issues { padding: 10px 12px; margin-bottom: 16px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px; font-size: 12px; }
 .recovery-issues p { margin: 3px 0; }
 .recovery-bar.recovery-cancelled { background: repeating-linear-gradient(135deg, currentColor 0 4px, transparent 4px 7px); border: 1px solid currentColor; }
+
+/* ---------------- access page ---------------- */
+
+.access-status {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.access-chips {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* The editing form sits under its table, set apart so the two read as
+   "what is stored" and "what is being changed". */
+.access-form {
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 14px;
+}
+
+.access-form textarea,
+.access-doc {
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+  width: 100%;
+}
+
+/* Rules get the room: the role column is wider than the user column, and a
+   long rule wraps inside its cell instead of pushing the row buttons out of
+   view. */
+.access-two {
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+}
+
+.access-two > .overview-panel {
+  margin-top: 0;
+}
+
+@media (max-width: 1100px) {
+  .access-two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.access-rule {
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.access-row-actions {
+  white-space: nowrap;
+}
+
+.access-role-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+
+.access-pick {
+  align-items: center;
+  display: inline-flex;
+  font-size: 12.5px;
+  gap: 5px;
+}
+
+.access-result {
+  font-size: 12.5px;
+  margin: 10px 0 0;
+  min-height: 1.4em;
+}
+
+.access-pre,
+#role-message,
+#access-user-message,
+#doc-message {
+  white-space: pre-wrap;
+}
+
+.op-message[data-tone="ok"] { color: var(--ok); }
+.op-message[data-tone="bad"] { color: var(--bad); }
+
+.access-summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}

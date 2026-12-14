@@ -370,6 +370,33 @@ curl -s -X POST http://localhost:8081/admin/api/access/check \
 Add a `"policy"` field holding a draft to get the answer that draft would
 give, before saving it.
 
+### From the dashboard
+
+The **Access** page of the admin dashboard does the same without curl. It
+shows the stored roles and which users hold them, and has a form for one role
+and a form for one user's roles. Rules are typed one per line, in the same
+form as in the examples above. Each form saves through the per-role and
+per-user routes, so a delegated administrator can use the page as far as
+their resources reach.
+
+- **Check without saving** runs the edited role, or the edited document,
+  through the same validation a save would. Every problem is listed at once.
+- The **Check** box asks whether a user may do something and names the rule
+  that decides. With **Unsaved edits** selected, the answer comes from the
+  policy as it would be with the edits on the page applied, so a change can
+  be tried on real users and topics before it is stored.
+- **Whole document** holds the policy as JSON for copying a policy in or out,
+  for the first policy, and for turning access control off. Saving it is a
+  whole-document write: it is refused if the policy changed since the text
+  was loaded.
+
+The page also points out users the broker knows that have no role, and names
+in the policy that match no user. Those hints need the user list, which is
+open only to callers who hold every action.
+
+A user whose roles do not cover the rest of the dashboard lands on the Access
+page after signing in, and the other pages send them back to it.
+
 ### Who may change the policy
 
 | Caller | May |
