@@ -370,6 +370,51 @@ curl -s -X POST http://localhost:8081/admin/api/access/check \
 Add a `"policy"` field holding a draft to get the answer that draft would
 give, before saving it.
 
+### From the command line
+
+`fibrilctl access` covers the same routes. `--username` and `--password` name
+the caller, and `--admin` the admin address when it is not the configured one.
+
+```sh
+# Keep the policy in a file, as TOML or JSON by extension.
+fibrilctl access export --output policy.toml
+
+# Validate an edited file without storing it, then store it.
+fibrilctl access apply policy.toml --dry-run
+fibrilctl access apply policy.toml
+
+# One role, one user.
+fibrilctl access role set billing-reader --allow "consume, view: billing.**"
+fibrilctl access role remove billing-reader
+fibrilctl access assign bob orders-writer support
+fibrilctl access unassign bob
+
+# Ask a question. Exits 0 when allowed and 1 when refused.
+fibrilctl access check bob publish orders.audit.eu
+fibrilctl access check bob publish orders.eu --policy policy.toml
+
+# Print the stored policy and version, or remove the policy.
+fibrilctl access show
+fibrilctl access off --yes
+```
+
+An exported TOML file reads like this:
+
+```toml
+[roles.orders-writer]
+allow = ["publish, declare: orders.**"]
+deny = ["*: orders.audit.**"]
+
+[users]
+bob = ["orders-writer"]
+```
+
+`apply` replaces the whole policy, so the file is the full truth afterwards.
+It reads the stored version itself, and is refused if someone else changes
+the policy between that read and the write. A refused policy lists every
+problem on its own line. `assign` replaces the roles a user holds, it does
+not add to them.
+
 ### From the dashboard
 
 The **Access** page of the admin dashboard does the same without curl. It

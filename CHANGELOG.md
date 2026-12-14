@@ -167,6 +167,11 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   access API are open to them only if they hold every action. The configured
   admin login stays outside the policy.
 
+- `fibrilctl access`: `show`, `export` and `apply` for keeping the policy in
+  a JSON or TOML file (`apply --dry-run` validates without storing), `role
+  set` and `role remove`, `assign` and `unassign`, `off --yes`, and `check`,
+  which exits 0 when the user is allowed and 1 when refused.
+
 - Access page in the admin dashboard. It lists roles and the users holding
   them, edits one role or one user's roles, and holds the whole policy as
   JSON for the first policy and for turning access control off. A check box

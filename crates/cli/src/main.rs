@@ -9,6 +9,8 @@ use fibril_client::{ClientOptions, NewMessage, QueueConfig};
 use fibril_config::{NodeLayout, ServerConfig, node_layout, node_layout::LayoutOutcome};
 use serde::{Deserialize, Serialize};
 
+mod access;
+
 #[derive(Debug, Parser)]
 #[command(name = "fibrilctl", about = "Operate a Fibril broker")]
 struct Cli {
@@ -58,6 +60,11 @@ enum Command {
     User {
         #[command(subcommand)]
         command: UserCommand,
+    },
+    /// Access policy: roles, their assignment to users, and checks.
+    Access {
+        #[command(subcommand)]
+        command: access::AccessCommand,
     },
     /// Cluster shared secret operations.
     Secret {
@@ -531,6 +538,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 UserCommand::Remove(args) => print_json(admin.remove_user(&args.user).await?)?,
                 UserCommand::List => print_json(admin.list_users().await?)?,
+            }
+        }
+        Command::Access { command } => {
+            let admin_addr = cli
+                .admin
+                .unwrap_or_else(|| connect_addr_for_bind(config.admin.listener.bind));
+            let admin = AdminClient {
+                addr: admin_addr,
+                username: cli.username,
+                password: cli.password,
+                http: reqwest::Client::new(),
+            };
+            let code = access::run(&admin, command).await?;
+            if code != 0 {
+                std::process::exit(code);
             }
         }
         Command::Node { command } => match command {
@@ -1131,6 +1153,37 @@ impl AdminClient {
             .await
             .with_context(|| format!("failed to connect to admin API at {}", self.addr))?;
         decode_admin_response(response).await
+    }
+
+    /// One request to the access API, returning the body of a success. A
+    /// refusal becomes an error worded by `access::refusal`, since these
+    /// refusals are written for the person changing the policy.
+    async fn access_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<String> {
+        let mut request = self
+            .http
+            .request(method, self.url(&format!("/admin/api/access{path}")))
+            .basic_auth(&self.username, Some(&self.password));
+        if let Some(body) = &body {
+            request = request.json(body);
+        }
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("failed to connect to admin API at {}", self.addr))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .context("failed to read admin API response")?;
+        if !status.is_success() {
+            bail!("refused: {}", access::refusal(status, &text));
+        }
+        Ok(text)
     }
 
     fn url(&self, path: &str) -> String {

@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
+fibril-access.workspace = true
 fibril-client = { path = "../client" }
 fibril-config = { path = "../config" }
 fibril-tls = { path = "../tls" }
@@ -21,6 +22,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
+toml = "0.5"
 
 [package.metadata.ai]
 training = "prohibited"

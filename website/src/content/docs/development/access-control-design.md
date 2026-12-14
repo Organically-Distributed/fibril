@@ -278,10 +278,11 @@ MCP server.
   resource and the outcome. This needs no configuration. Denied requests are
   logged once per connection, user, action and resource, so a misbehaving
   client cannot flood the log.
-- **Check a policy file.** `fibrilctl access check-policy policy.toml`
-  validates a file with the same parser and line-numbered errors as the
-  broker, and `--fmt` rewrites it in a normalized order, so typos fail before
-  they reach a cluster and reviews stay clean.
+- **Check a policy file.** `fibrilctl access apply policy.toml --dry-run`
+  sends the file to the broker's own validation and prints every problem,
+  so typos fail before they reach a cluster. `fibrilctl access export`
+  writes the stored policy in a normalized order, which keeps reviews clean.
+  Validation without a reachable broker is not implemented.
 
 ## Service tokens
 
@@ -344,7 +345,8 @@ action, so admitting users never gives one of them more than their roles.
 4. Admin API and dashboard enforcement, filtered listings, and the policy
    editor with the check box.
 5. Forwarded session checks on both ends.
-6. `fibrilctl access check`, `check-policy` and the effective access view.
+6. `fibrilctl access` commands (implemented, see the operator guide) and the
+   effective access view.
 7. The audit of allowed destructive and administrative actions.
 8. Service tokens.
 
