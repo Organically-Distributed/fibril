@@ -64,3 +64,122 @@ test('data actions need a topic, administration actions do not', () => {
   assert.equal(access.accessIsDataAction('access.edit'), false);
   assert.equal(access.ACCESS_DATA_ACTIONS.length + access.ACCESS_ADMIN_ACTIONS.length, 14);
 });
+
+const roundTrip = (spec) => access.accessModelSpec(access.accessRoleModel(spec));
+
+test('rule lines sort into the editor parts', () => {
+  const model = access.accessRoleModel({
+    allow: ['publish, declare: orders.**', 'view, settings.view: **', 'access.edit: payments.**'],
+    deny: ['*: orders.audit.**'],
+  });
+  assert.equal(model.full, false);
+  assert.deepEqual(model.rules, [
+    { deny: false, actions: ['publish', 'declare'], patterns: ['orders.**'] },
+    { deny: true, actions: access.ACCESS_DATA_ACTIONS, patterns: ['orders.audit.**'] },
+  ]);
+  assert.deepEqual(model.admin, { 'access.edit': 'allow' });
+  assert.deepEqual(model.edit, ['payments.**']);
+  // An administration action with a topic is refused by the broker, so the
+  // line is kept as written instead of being silently repaired.
+  assert.deepEqual(model.other.allow, ['view, settings.view: **']);
+});
+
+test('a line mixing data and administration actions is split', () => {
+  const model = access.accessRoleModel({ allow: ['consume, access.edit: payments.**', 'users.edit, settings.view'] });
+  assert.deepEqual(model.rules, [{ deny: false, actions: ['consume'], patterns: ['payments.**'] }]);
+  assert.deepEqual(model.admin, { 'access.edit': 'allow', 'users.edit': 'allow', 'settings.view': 'allow' });
+  assert.deepEqual(access.accessModelSpec(model), {
+    allow: ['consume: payments.**', 'settings.view, users.edit', 'access.edit: payments.**'],
+  });
+});
+
+test('roles round-trip through the editor model', () => {
+  for (const spec of [
+    { allow: ['*'] },
+    { allow: ['publish, declare: orders.**'], deny: ['*: orders.audit.**'] },
+    { allow: ['consume, view: a.*, b/workers'] },
+    { allow: ['access.edit: payments.**'] },
+    { allow: ['settings.view, access.edit'], deny: ['cluster.manage'] },
+    {},
+  ]) {
+    assert.deepEqual(roundTrip(spec), spec);
+  }
+  assert.deepEqual(roundTrip({ allow: [{ actions: ['view'], resources: ['**'] }] }), { allow: ['view: **'] });
+});
+
+test('lines the controls cannot express are kept word for word', () => {
+  const spec = {
+    allow: ['access.edit: payments.**', 'frobnicate: x'],
+    deny: ['*', 'access.edit: payments.secret.**'],
+  };
+  const model = access.accessRoleModel(spec);
+  assert.deepEqual(model.other, { allow: ['frobnicate: x'], deny: ['*', 'access.edit: payments.secret.**'] });
+  assert.deepEqual(roundTrip(spec), spec);
+});
+
+test('unscoped policy editing absorbs a narrower line', () => {
+  const model = access.accessRoleModel({ allow: ['access.edit: payments.**', 'access.edit'] });
+  assert.deepEqual(model.edit, []);
+  assert.deepEqual(access.accessModelSpec(model), { allow: ['access.edit'] });
+});
+
+test('a half-filled row is reported before saving', () => {
+  const model = access.accessEmptyModel();
+  model.rules.push({ deny: false, actions: [], patterns: [''] });
+  model.rules.push({ deny: false, actions: ['view'], patterns: ['a..b'] });
+  assert.deepEqual(access.accessModelProblems(model), [
+    'Rule 1 has no action selected.',
+    'Rule 1 needs a topic pattern.',
+    'Rule 2, pattern a..b: a name segment is empty.',
+  ]);
+});
+
+test('pattern problems follow the broker grammar', () => {
+  for (const good of ['orders', 'orders.*', 'orders.**', '**', 'a.inv*', 'a.**/workers', 'a/*', '**.eu']) {
+    assert.equal(access.accessPatternProblem(good), '', good);
+  }
+  for (const bad of ['a..b', 'a/b/c', 'a/', 'a.**.b.**', 'a.x**', 'a.*x*', 'Orders', 'a b']) {
+    assert.notEqual(access.accessPatternProblem(bad), '', bad);
+  }
+});
+
+test('topic matching agrees with the broker', () => {
+  const topics = ['billing', 'billing.invoices', 'billing.inventory', 'billing.eu.west.invoices', 'orders'];
+  const hit = (pattern) => access.accessMatchingTopics(pattern, topics);
+  assert.deepEqual(hit('billing.invoices'), ['billing.invoices']);
+  assert.deepEqual(hit('billing.*'), ['billing.invoices', 'billing.inventory']);
+  assert.deepEqual(hit('billing.**'), topics.slice(0, 4));
+  assert.deepEqual(hit('billing.inv*'), ['billing.invoices', 'billing.inventory']);
+  assert.deepEqual(hit('billing.**.invoices'), ['billing.invoices', 'billing.eu.west.invoices']);
+  assert.deepEqual(hit('**/workers'), topics);
+  assert.deepEqual(hit('a..b'), []);
+});
+
+test('a role reads back as sentences', () => {
+  const model = access.accessRoleModel({
+    allow: ['publish, declare: orders.**', 'access.edit: payments.*'],
+    deny: ['*: orders.audit.**', 'cluster.manage'],
+  });
+  assert.deepEqual(access.accessRoleSentences(model), [
+    'May publish and declare on orders and everything under it.',
+    'May never do anything on orders.audit and everything under it.',
+    'May change roles that stay within topics directly under payments.',
+    'May never manage the cluster.',
+  ]);
+  assert.deepEqual(access.accessRoleSentences(access.accessRoleModel({ allow: ['*'] })),
+    ['May do everything, administration included.']);
+  assert.deepEqual(access.accessRoleSentences(access.accessEmptyModel()), ['Grants nothing yet.']);
+  assert.equal(access.accessPatternWords('orders/workers'), 'orders, group workers');
+});
+
+test('templates give a fresh model each time', () => {
+  const first = access.accessTemplateModel('writer');
+  first.rules[0].actions.push('view');
+  assert.deepEqual(access.accessTemplateModel('writer').rules[0].actions, ['publish', 'declare']);
+  assert.equal(access.accessTemplateModel('administrator').full, true);
+  for (const key of Object.keys(access.ACCESS_TEMPLATES)) {
+    const model = access.accessTemplateModel(key);
+    for (const rule of model.rules) if (!rule.patterns[0]) rule.patterns[0] = 'x.**';
+    assert.deepEqual(access.accessModelProblems(model), [], key);
+  }
+});

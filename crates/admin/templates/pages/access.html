@@ -18,47 +18,84 @@
   </div>
 </section>
 
-<div class="overview-two access-two">
-  <section class="overview-panel" aria-label="Roles">
-    <div class="overview-panel-heading">
-      <h5>Roles</h5>
-      <p>One rule per line: actions, then a colon and the topics they apply to.</p>
-    </div>
-    <div class="queue-table-wrap">
-      <table class="table table-compact metric-table">
-        <thead>
-          <tr><th>Role</th><th>Allow</th><th>Deny</th><th>Users</th><th></th></tr>
-        </thead>
-        <tbody id="role-rows"></tbody>
-      </table>
-    </div>
-    <p class="queue-group-note" id="roles-note" hidden>No roles yet.</p>
+<section class="overview-panel" aria-label="Roles">
+  <div class="overview-panel-heading">
+    <h5>Roles</h5>
+    <p>What a role grants, read back in words. Edit one to change its rules.</p>
+  </div>
+  <div class="queue-table-wrap">
+    <table class="table table-compact metric-table">
+      <thead>
+        <tr><th>Role</th><th>Grants</th><th>Users</th><th></th></tr>
+      </thead>
+      <tbody id="role-rows"></tbody>
+    </table>
+  </div>
+  <p class="queue-group-note" id="roles-note" hidden>No roles yet.</p>
 
-    <div class="access-form">
+  <div class="access-form" id="role-editor">
+    <div class="access-editor-head">
       <label class="settings-field">
         <span class="settings-label">Role name</span>
-        <input id="role-name" autocomplete="off" spellcheck="false" placeholder="orders-writer">
+        <input id="role-name" class="mono" autocomplete="off" spellcheck="false" placeholder="orders-writer">
       </label>
-      <label class="settings-field">
-        <span class="settings-label">Allow</span>
-        <textarea id="role-allow" class="mono" rows="4" spellcheck="false"
-          placeholder="publish, declare: orders.**&#10;view"></textarea>
-      </label>
-      <label class="settings-field">
-        <span class="settings-label">Deny</span>
-        <textarea id="role-deny" class="mono" rows="2" spellcheck="false"
-          placeholder="*: orders.audit.**"></textarea>
-      </label>
-      <div class="settings-actions">
-        <button class="btn btn-primary" id="role-save" type="button">Save role</button>
-        <button class="btn" id="role-try" type="button">Check without saving</button>
-        <button class="btn" id="role-clear" type="button">Clear</button>
+      <div class="access-templates">
+        <span class="message-muted">Start from</span>
+        <span id="role-templates" class="access-chips"></span>
       </div>
-      <p id="role-message" class="op-message"></p>
     </div>
-  </section>
 
-  <section class="overview-panel" aria-label="Users">
+    <label class="access-pick access-full">
+      <input type="checkbox" id="role-full">
+      <span>Full access: every action on every topic, administration included</span>
+    </label>
+
+    <div>
+      <div class="access-block-title">Topics</div>
+      <div id="rule-rows"></div>
+      <div class="settings-actions access-tight">
+        <button class="btn btn-sm" id="rule-add" type="button">Add rule</button>
+        <button class="btn btn-sm" id="rule-add-deny" type="button">Add exception</button>
+        <span class="message-muted">An exception denies, and a deny always wins over an allow.</span>
+      </div>
+    </div>
+
+    <div>
+      <div class="access-block-title">Administration</div>
+      <div id="admin-rows" class="access-admin"></div>
+    </div>
+
+    <details id="role-other">
+      <summary class="access-summary-small">Rules written by hand</summary>
+      <p class="queue-group-note">Rule lines the controls above cannot express, kept as they are.
+        One per line, such as <span class="mono">access.edit: payments.secret.**</span>.</p>
+      <div class="access-other">
+        <label class="settings-field">
+          <span class="settings-label">Allow</span>
+          <textarea id="role-other-allow" class="mono" rows="2" spellcheck="false"></textarea>
+        </label>
+        <label class="settings-field">
+          <span class="settings-label">Deny</span>
+          <textarea id="role-other-deny" class="mono" rows="2" spellcheck="false"></textarea>
+        </label>
+      </div>
+    </details>
+
+    <div class="access-words">
+      <div class="access-block-title">In words</div>
+      <ul id="role-words"></ul>
+    </div>
+
+    <div class="settings-actions">
+      <button class="btn btn-primary" id="role-save" type="button">Save role</button>
+      <button class="btn" id="role-try" type="button">Check without saving</button>
+      <button class="btn" id="role-clear" type="button">Clear</button>
+    </div>
+    <p id="role-message" class="op-message"></p>
+  </div>
+</section>
+
+<section class="overview-panel" aria-label="Users">
     <div class="overview-panel-heading">
       <h5>Users</h5>
       <p>A user without roles is refused everything while a policy is in effect.</p>
@@ -76,8 +113,7 @@
     <div class="access-form">
       <label class="settings-field">
         <span class="settings-label">User</span>
-        <input id="access-user-name" list="access-user-list" autocomplete="off" spellcheck="false">
-        <datalist id="access-user-list"></datalist>
+        <input id="access-user-name" autocomplete="off" spellcheck="false">
       </label>
       <div class="settings-field">
         <span class="settings-label">Roles</span>
@@ -90,7 +126,6 @@
       <p id="access-user-message" class="op-message"></p>
     </div>
   </section>
-</div>
 
 <section class="overview-panel" aria-label="Check">
   <div class="overview-panel-heading">
@@ -101,7 +136,7 @@
   <div class="settings-inline-form">
     <label class="settings-field">
       <span class="settings-label">User</span>
-      <input id="check-user" list="access-user-list" autocomplete="off" spellcheck="false">
+      <input id="check-user" autocomplete="off" spellcheck="false">
     </label>
     <label class="settings-field">
       <span class="settings-label">Action</span>
@@ -159,6 +194,9 @@ const signedInUser = $("access-root").dataset.caller || "";
 // and never overwritten by the periodic refresh.
 let view = { version: 0, policy: null, root_editors: [] };
 let knownUsers = null;
+let knownTopics = [];
+// The role being edited, as the parts the editor has controls for.
+let roleModel = accessEmptyModel();
 let docDirty = false;
 let docLoadedVersion = null;
 
@@ -202,9 +240,14 @@ function chips(items, cls) {
   return items.map((item) => `<span class="${cls}">${escapeHtml(item)}</span>`).join(" ");
 }
 
-function ruleCell(rules) {
-  if (!rules || !rules.length) return '<span class="message-muted">-</span>';
-  return rules.map((rule) => `<div class="mono access-rule">${escapeHtml(accessRuleLine(rule))}</div>`).join("");
+// The stored rule lines stay one hover away, for comparing with a file.
+function grantsCell(spec) {
+  const lines = [
+    ...(spec.allow || []).map((rule) => `allow  ${accessRuleLine(rule)}`),
+    ...(spec.deny || []).map((rule) => `deny   ${accessRuleLine(rule)}`),
+  ].join("\n");
+  return `<div class="access-grants" title="${escapeHtml(lines)}">${
+    accessRoleSentences(accessRoleModel(spec)).map((s) => `<div>${escapeHtml(s)}</div>`).join("")}</div>`;
 }
 
 function renderStatus() {
@@ -231,8 +274,7 @@ function renderRoles() {
     const users = accessUsersOfRole(view.policy, name);
     return `<tr>
       <td class="mono">${escapeHtml(name)}</td>
-      <td>${ruleCell(spec.allow)}</td>
-      <td>${ruleCell(spec.deny)}</td>
+      <td>${grantsCell(spec)}</td>
       <td>${users.length ? escapeHtml(users.join(", ")) : '<span class="message-muted">none</span>'}</td>
       <td class="text-right access-row-actions">
         <button class="btn btn-sm role-edit" data-role="${escapeHtml(name)}" type="button">Edit</button>
@@ -271,9 +313,6 @@ function renderUsers() {
   document.querySelectorAll(".user-edit").forEach((btn) => {
     btn.addEventListener("click", () => loadUser(btn.dataset.user));
   });
-  // Suggestions cover every broker user, also while no policy is stored.
-  const suggestions = [...new Set([...rows, ...(knownUsers || [])])].sort();
-  $("access-user-list").innerHTML = suggestions.map((name) => `<option value="${escapeHtml(name)}">`).join("");
 }
 
 // Rebuilt on every refresh so a role created elsewhere becomes selectable.
@@ -291,14 +330,373 @@ function pickedRoles() {
   return [...document.querySelectorAll("#access-user-roles input:checked")].map((input) => input.value);
 }
 
-function loadRole(name) {
-  const spec = view.policy?.roles?.[name] || {};
-  $("role-name").value = name;
-  $("role-allow").value = accessRulesText(spec.allow);
-  $("role-deny").value = accessRulesText(spec.deny);
-  show("role-message", "");
-  $("role-name").scrollIntoView({ block: "nearest" });
+function patternHint(pattern) {
+  const text = pattern.trim();
+  if (!text) return { text: "Type a topic name, or pick a shortcut.", tone: "" };
+  const problem = accessPatternProblem(text);
+  if (problem) return { text: `Not a valid pattern: ${problem}.`, tone: "bad" };
+  if (!knownTopics.length) return { text: `Covers ${accessPatternWords(text)}.`, tone: "" };
+  const hits = accessMatchingTopics(text, knownTopics);
+  if (!hits.length) return { text: `Covers ${accessPatternWords(text)}. No existing topic matches yet.`, tone: "" };
+  const shown = hits.slice(0, 6).join(", ");
+  return { text: `Matches now: ${shown}${hits.length > 6 ? ` and ${hits.length - 6} more` : ""}.`, tone: "" };
+}
+
+// A pick list under a text field. The native datalist is not used: it
+// does not open in every embedded browser, and it cannot say what a
+// choice means. The field still takes free text.
+function attachPicker(input, choices, onPick) {
+  const wrap = document.createElement("span");
+  wrap.className = "access-combo";
+  input.replaceWith(wrap);
+  const menu = document.createElement("div");
+  menu.className = "access-menu";
+  menu.hidden = true;
+  wrap.append(input, menu);
+  input.removeAttribute("list");
+  let active = -1;
+
+  const items = () => [...menu.querySelectorAll(".access-menu-item")];
+  const mark = (next) => {
+    const all = items();
+    if (!all.length) return;
+    active = (next + all.length) % all.length;
+    all.forEach((el, i) => el.classList.toggle("active", i === active));
+    all[active].scrollIntoView({ block: "nearest" });
+  };
+  const close = () => { menu.hidden = true; active = -1; };
+  const pick = (value) => {
+    input.value = value;
+    close();
+    onPick(value);
+  };
+  const open = (filter) => {
+    const all = choices();
+    if (!all.length) return close();
+    // What is typed narrows the list. Pattern stars are ignored, so
+    // "orders.**" still finds the topics under orders.
+    const needle = filter ? input.value.trim().replace(/[*/]+/g, "").replace(/\.+$/, "") : "";
+    const shown = needle ? all.filter((c) => c.value.includes(needle)) : all;
+    menu.replaceChildren();
+    let group = null;
+    for (const choice of (shown.length ? shown : all).slice(0, 60)) {
+      if (choice.group !== group) {
+        group = choice.group;
+        const head = document.createElement("div");
+        head.className = "access-menu-head";
+        head.textContent = group;
+        menu.append(head);
+      }
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "access-menu-item";
+      const value = document.createElement("span");
+      value.className = "mono";
+      value.textContent = choice.value;
+      const note = document.createElement("span");
+      note.className = "access-menu-note";
+      note.textContent = choice.note || "";
+      item.append(value, note);
+      // mousedown, so the field does not lose focus before the choice lands.
+      item.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        pick(choice.value);
+      });
+      menu.append(item);
+    }
+    active = -1;
+    menu.hidden = false;
+  };
+
+  input.addEventListener("focus", () => open(false));
+  input.addEventListener("click", () => { if (menu.hidden) open(false); });
+  input.addEventListener("input", () => open(true));
+  input.addEventListener("blur", close);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") return close();
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (menu.hidden) open(false);
+      mark(active + (event.key === "ArrowDown" ? 1 : -1));
+    } else if (event.key === "Enter" && !menu.hidden && active >= 0) {
+      event.preventDefault();
+      items()[active].dispatchEvent(new MouseEvent("mousedown", { cancelable: true }));
+    }
+  });
+}
+
+// Existing namespaces first, since a rule usually covers a whole area,
+// then the single topics.
+function topicChoices() {
+  const namespaces = new Set();
+  for (const topic of knownTopics) {
+    const parts = topic.split(".");
+    for (let n = 1; n < parts.length; n++) namespaces.add(parts.slice(0, n).join("."));
+  }
+  return [
+    ...[...namespaces].sort().map((name) => ({
+      group: "Areas",
+      value: `${name}.**`,
+      note: `${accessMatchingTopics(`${name}.**`, knownTopics).length} topics`,
+    })),
+    ...knownTopics.map((topic) => ({ group: "Topics", value: topic, note: "" })),
+  ];
+}
+
+function userChoices() {
+  const names = new Set([...Object.keys(view.policy?.users || {}), ...(knownUsers || [])]);
+  return [...names].sort().map((name) => ({
+    group: "Users",
+    value: name,
+    note: (view.policy?.users?.[name] || []).join(", ") || (view.policy ? "no roles" : ""),
+  }));
+}
+
+function button(label, cls, onClick, title) {
+  const el = document.createElement("button");
+  el.type = "button";
+  el.className = cls;
+  el.textContent = label;
+  if (title) el.title = title;
+  el.addEventListener("click", onClick);
+  return el;
+}
+
+// One input per pattern with its own hint. Typing updates the model and
+// the hint in place, so the field keeps focus. Everything else re-renders.
+function patternList(patterns, onChange, focusBox) {
+  const wrap = document.createElement("div");
+  wrap.className = "access-patterns";
+  patterns.forEach((pattern, index) => {
+    const line = document.createElement("div");
+    line.className = "access-pattern";
+    const input = document.createElement("input");
+    input.className = "mono";
+    input.value = pattern;
+    input.placeholder = "orders.**";
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    input.setAttribute("aria-label", "Topic pattern");
+    const hint = document.createElement("span");
+    hint.className = "access-hint";
+    const paint = () => {
+      const { text, tone } = patternHint(input.value);
+      hint.textContent = text;
+      hint.dataset.tone = tone;
+    };
+    input.addEventListener("input", () => {
+      patterns[index] = input.value;
+      paint();
+      onChange(false);
+    });
+    input.addEventListener("focus", () => { focusBox.index = index; });
+    line.append(input);
+    attachPicker(input, topicChoices, (value) => {
+      patterns[index] = value;
+      onChange(true);
+    });
+    if (patterns.length > 1) {
+      line.append(button("Remove", "btn btn-sm", () => {
+        patterns.splice(index, 1);
+        onChange(true);
+      }));
+    }
+    line.append(hint);
+    paint();
+    wrap.append(line);
+  });
+  return wrap;
+}
+
+// Shortcuts rewrite the pattern last touched in the row, so the common
+// shapes need no knowledge of the * and ** notation.
+function patternShortcuts(patterns, onChange, focusBox, withAny) {
+  const wrap = document.createElement("div");
+  wrap.className = "access-chips";
+  const target = () => Math.min(focusBox.index ?? patterns.length - 1, patterns.length - 1);
+  const base = () => (patterns[target()] || "").trim().split("/")[0].replace(/\.\*\*?$/, "");
+  const set = (make) => () => {
+    const stem = base();
+    if (make.length && (!stem || stem === "**" || stem === "*")) {
+      toast("Type a topic name first.");
+      return;
+    }
+    patterns[target()] = make(stem);
+    onChange(true);
+  };
+  wrap.append(
+    button("only this topic", "access-chip", set((stem) => stem), "Exactly the name typed"),
+    button("and everything under it", "access-chip", set((stem) => `${stem}.**`), "The name and any name that starts with it and a dot"),
+    button("its direct children", "access-chip", set((stem) => `${stem}.*`), "Names one level below"),
+  );
+  if (withAny) wrap.append(button("any topic", "access-chip", set(() => "**"), "Every topic on the broker"));
+  wrap.append(button("another topic", "access-chip", () => {
+    patterns.push("");
+    focusBox.index = patterns.length - 1;
+    onChange(true);
+  }, "Add a second pattern to this rule"));
+  return wrap;
+}
+
+function seg(options, current, onPick) {
+  const wrap = document.createElement("span");
+  wrap.className = "access-seg";
+  for (const [value, label, tone] of options) {
+    const el = button(label, `access-seg-btn${value === current ? " on" : ""}`, () => onPick(value));
+    if (tone) el.dataset.tone = tone;
+    el.setAttribute("aria-pressed", String(value === current));
+    wrap.append(el);
+  }
+  return wrap;
+}
+
+function row(label, ...children) {
+  const line = document.createElement("div");
+  line.className = "access-line";
+  const name = document.createElement("span");
+  name.className = "access-line-label";
+  name.textContent = label;
+  const body = document.createElement("div");
+  body.className = "access-line-body";
+  body.append(...children);
+  line.append(name, body);
+  return line;
+}
+
+function renderRuleRows() {
+  const box = $("rule-rows");
+  box.replaceChildren();
+  if (!roleModel.rules.length) {
+    const empty = document.createElement("p");
+    empty.className = "queue-group-note";
+    empty.textContent = roleModel.full
+      ? "Full access already covers every topic. Add an exception to carve something out."
+      : "No topic rules. Add one, or start from a template.";
+    box.append(empty);
+  }
+  roleModel.rules.forEach((rule, index) => {
+    rule.focus = rule.focus || {};
+    const card = document.createElement("div");
+    card.className = `access-rule-card${rule.deny ? " deny" : ""}`;
+    const head = document.createElement("div");
+    head.className = "access-rule-head";
+    head.append(
+      seg([[false, "Allow", "ok"], [true, "Deny", "bad"]], rule.deny, (deny) => {
+        rule.deny = deny;
+        roleChanged(true);
+      }),
+      button("Remove rule", "btn btn-sm access-push", () => {
+        roleModel.rules.splice(index, 1);
+        roleChanged(true);
+      }),
+    );
+    const chips = document.createElement("div");
+    chips.className = "access-chips";
+    for (const action of ACCESS_DATA_ACTIONS) {
+      const on = rule.actions.includes(action);
+      const chip = button(action, `access-chip mono${on ? " on" : ""}`, () => {
+        rule.actions = on ? rule.actions.filter((a) => a !== action) : [...rule.actions, action];
+        roleChanged(true);
+      }, ACCESS_ACTION_HINTS[action]);
+      chip.setAttribute("aria-pressed", String(on));
+      chips.append(chip);
+    }
+    chips.append(
+      button("all", "access-link", () => { rule.actions = [...ACCESS_DATA_ACTIONS]; roleChanged(true); }),
+      button("none", "access-link", () => { rule.actions = []; roleChanged(true); }),
+    );
+    const onChange = (structural) => roleChanged(structural);
+    card.append(
+      head,
+      row("Actions", chips),
+      row("Topics", patternList(rule.patterns, onChange, rule.focus),
+        patternShortcuts(rule.patterns, onChange, rule.focus, true)),
+    );
+    box.append(card);
+  });
+}
+
+function renderAdminRows() {
+  const box = $("admin-rows");
+  box.replaceChildren();
+  for (const action of ACCESS_ADMIN_ACTIONS) {
+    const state = roleModel.full && !roleModel.admin[action] ? "full" : roleModel.admin[action] || "";
+    const line = document.createElement("div");
+    line.className = "access-admin-row";
+    const label = document.createElement("span");
+    label.className = "access-admin-label";
+    label.textContent = ACCESS_ADMIN_LABELS[action];
+    label.title = action;
+    line.append(label, seg(
+      [["", state === "full" ? "Via full access" : "Off"], ["allow", "Allow", "ok"], ["deny", "Deny", "bad"]],
+      roleModel.admin[action] || "",
+      (value) => {
+        if (value) roleModel.admin[action] = value;
+        else delete roleModel.admin[action];
+        if (action === "access.edit" && !value) roleModel.edit = [];
+        roleChanged(true);
+      }));
+    box.append(line);
+    if (action === "access.edit" && roleModel.admin[action]) {
+      const scope = document.createElement("div");
+      scope.className = "access-admin-scope";
+      const focus = (roleModel.editFocus = roleModel.editFocus || {});
+      const onChange = (structural) => roleChanged(structural);
+      if (roleModel.edit.length) {
+        const note = document.createElement("span");
+        note.className = "message-muted";
+        note.textContent = "Only roles whose rules stay inside these topics, and only data actions:";
+        scope.append(note, patternList(roleModel.edit, onChange, focus),
+          patternShortcuts(roleModel.edit, onChange, focus, false),
+          button("no limit, the whole policy", "access-link", () => { roleModel.edit = []; roleChanged(true); }));
+      } else {
+        const note = document.createElement("span");
+        note.className = "message-muted";
+        note.textContent = "Covers the whole policy, including this role. ";
+        scope.append(note, button("limit to some topics", "access-link", () => {
+          roleModel.edit = [""];
+          roleChanged(true);
+        }));
+      }
+      box.append(scope);
+    }
+  }
+}
+
+function renderWords() {
+  const list = $("role-words");
+  list.replaceChildren(...accessRoleSentences(roleModel).map((sentence) => {
+    const item = document.createElement("li");
+    item.textContent = sentence;
+    return item;
+  }));
+}
+
+// `structural` is false while a pattern is being typed: the rows stay as
+// they are so the field keeps its focus and caret.
+function roleChanged(structural) {
+  if (structural) {
+    renderRuleRows();
+    renderAdminRows();
+  }
+  renderWords();
   describeDraft();
+}
+
+function showRoleModel(model) {
+  roleModel = model;
+  $("role-full").checked = model.full;
+  $("role-other-allow").value = model.other.allow.join("\n");
+  $("role-other-deny").value = model.other.deny.join("\n");
+  $("role-other").open = model.other.allow.length + model.other.deny.length > 0;
+  roleChanged(true);
+}
+
+function loadRole(name) {
+  $("role-name").value = name;
+  showRoleModel(accessRoleModel(view.policy?.roles?.[name] || {}));
+  show("role-message", "");
+  $("role-editor").scrollIntoView({ block: "nearest" });
 }
 
 function loadUser(name) {
@@ -309,10 +707,31 @@ function loadUser(name) {
   describeDraft();
 }
 
+function roleTouched() {
+  const m = roleModel;
+  return m.full || m.rules.length > 0 || Object.keys(m.admin).length > 0
+    || m.other.allow.length + m.other.deny.length > 0;
+}
+
 function roleDraft() {
   const name = $("role-name").value.trim();
   if (!name) return null;
-  return { name, spec: accessRoleSpec($("role-allow").value, $("role-deny").value) };
+  return { name, spec: accessModelSpec(roleModel) };
+}
+
+// The role to send, or null after saying what is still missing.
+function roleReady() {
+  const role = roleDraft();
+  if (!role) {
+    show("role-message", "Enter a role name.", "bad");
+    return null;
+  }
+  const problems = accessModelProblems(roleModel);
+  if (problems.length) {
+    show("role-message", problems.map((p) => `- ${p}`).join("\n"), "bad");
+    return null;
+  }
+  return role;
 }
 
 function userDraft() {
@@ -397,6 +816,7 @@ async function refresh() {
   ]);
   if (!pageActive()) return;
   knownUsers = Array.isArray(users) ? users.map((u) => u.username) : null;
+  refreshTopics();
   if (!policy) {
     const state = $("access-state");
     state.className = "chip-bad";
@@ -404,6 +824,19 @@ async function refresh() {
     return;
   }
   adopt(policy);
+}
+
+// Existing topic names feed the suggestions and the "matches now" hints.
+// The listing is open only to callers who hold every action. Without it
+// the editor works the same, minus those hints.
+async function refreshTopics() {
+  const data = await api("/admin/api/queues_debug").catch(() => null);
+  if (!pageActive() || !data) return;
+  const topics = [...new Set((data.queues || []).map((q) => q.topic).filter(Boolean))].sort();
+  if (topics.join("\n") === knownTopics.join("\n")) return;
+  knownTopics = topics;
+  // Hints are repainted only while no field is being typed in.
+  if (!/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || "")) renderRuleRows();
 }
 
 // A write returns the new policy, and a conflict returns the current one.
@@ -429,8 +862,8 @@ async function tryPolicy(policy, messageId) {
 
 $("role-save").addEventListener("click", async () => {
   if (!pageActive()) return;
-  const role = roleDraft();
-  if (!role) return show("role-message", "Enter a role name.", "bad");
+  const role = roleReady();
+  if (!role) return;
   const result = await send("PUT", `/admin/api/access/roles/${encodeURIComponent(role.name)}`, role.spec);
   if (!pageActive()) return;
   settle(result);
@@ -439,15 +872,15 @@ $("role-save").addEventListener("click", async () => {
 
 $("role-try").addEventListener("click", async () => {
   if (!pageActive()) return;
-  const role = roleDraft();
-  if (!role) return show("role-message", "Enter a role name.", "bad");
+  const role = roleReady();
+  if (!role) return;
   await tryPolicy(accessWithRole(view.policy, role.name, role.spec), "role-message");
 });
 
 $("role-clear").addEventListener("click", () => {
-  for (const id of ["role-name", "role-allow", "role-deny"]) $(id).value = "";
+  $("role-name").value = "";
+  showRoleModel(accessEmptyModel());
   show("role-message", "");
-  describeDraft();
 });
 
 async function deleteRole(name) {
@@ -532,9 +965,35 @@ $("check-action").innerHTML =
   `<optgroup label="Administration">${ACCESS_ADMIN_ACTIONS.map((a) => `<option>${a}</option>`).join("")}</optgroup>`;
 $("check-action").addEventListener("change", syncCheckFields);
 $("check-source").addEventListener("change", describeDraft);
-for (const id of ["role-name", "role-allow", "role-deny", "access-user-name"]) {
+for (const id of ["role-name", "access-user-name"]) {
   $(id).addEventListener("input", describeDraft);
 }
+
+$("role-full").addEventListener("change", () => {
+  roleModel.full = $("role-full").checked;
+  roleChanged(true);
+});
+$("rule-add").addEventListener("click", () => {
+  roleModel.rules.push({ deny: false, actions: [], patterns: [""] });
+  roleChanged(true);
+});
+$("rule-add-deny").addEventListener("click", () => {
+  roleModel.rules.push({ deny: true, actions: [...ACCESS_DATA_ACTIONS], patterns: [""] });
+  roleChanged(true);
+});
+for (const effect of ["allow", "deny"]) {
+  $(`role-other-${effect}`).addEventListener("input", () => {
+    roleModel.other[effect] = accessParseRules($(`role-other-${effect}`).value);
+    roleChanged(false);
+  });
+}
+$("role-templates").append(...Object.entries(ACCESS_TEMPLATES).map(([key, template]) =>
+  button(template.label, "access-chip", () => {
+    if (roleTouched() && !confirm("Replace the rules in the editor with this template?")) return;
+    showRoleModel(accessTemplateModel(key));
+    show("role-message", "");
+    ($("role-name").value ? document.querySelector("#rule-rows input") : $("role-name"))?.focus();
+  })));
 $("access-user-roles").addEventListener("change", describeDraft);
 
 $("doc-text").addEventListener("input", () => {
@@ -603,7 +1062,11 @@ $("access-start").addEventListener("click", () => {
   describeDraft();
 });
 
+attachPicker($("check-user"), userChoices, () => {});
+attachPicker($("access-user-name"), userChoices, (name) => loadUser(name));
+attachPicker($("check-topic"), () => knownTopics.map((topic) => ({ group: "Topics", value: topic, note: "" })), () => {});
 syncCheckFields();
+showRoleModel(accessEmptyModel());
 autoRefresh(refresh, 10000);
 refresh();
 </script>

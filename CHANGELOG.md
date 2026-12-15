@@ -172,8 +172,14 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   set` and `role remove`, `assign` and `unassign`, `off --yes`, and `check`,
   which exits 0 when the user is allowed and 1 when refused.
 
-- Access page in the admin dashboard. It lists roles and the users holding
-  them, edits one role or one user's roles, and holds the whole policy as
+- Access page in the admin dashboard. It lists roles in plain sentences with
+  the users holding them. The role editor is built from controls: rule rows
+  with an allow or deny switch, action chips and topic patterns, switches
+  for administration actions, role templates, and a read-back of the role
+  in words. Topic patterns are the only typed part, with suggestions,
+  shortcuts for the common shapes and a list of the existing topics a
+  pattern matches. The page also sets one user's roles and holds the whole
+  policy as
   JSON for the first policy and for turning access control off. A check box
   answers whether a user may do something and which rule decides, from the
   saved policy or from the unsaved edits on the page, and every form can be

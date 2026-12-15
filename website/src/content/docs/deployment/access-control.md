@@ -418,11 +418,31 @@ not add to them.
 ### From the dashboard
 
 The **Access** page of the admin dashboard does the same without curl. It
-shows the stored roles and which users hold them, and has a form for one role
-and a form for one user's roles. Rules are typed one per line, in the same
-form as in the examples above. Each form saves through the per-role and
-per-user routes, so a delegated administrator can use the page as far as
-their resources reach.
+lists the stored roles, each read back in plain sentences, with the users
+who hold them, and has an editor for one role and a form for one user's
+roles. Each saves through the per-role and per-user routes, so a delegated
+administrator can use the page as far as their resources reach.
+
+In the role editor, everything with a fixed set of values is clicked rather
+than typed:
+
+- A rule is a row with an allow or deny switch, the eight data actions as
+  chips, and one or more topic patterns. "Add exception" starts a deny row.
+- The pattern is the only typed part. It suggests existing topics, shows
+  which existing topics it matches, and says what is wrong with a pattern
+  the broker would refuse. Shortcuts turn a typed name into "only this
+  topic", "and everything under it" (`name.**`) or "its direct children"
+  (`name.*`).
+- Administration actions are switches: off, allow or deny. Changing the
+  access policy can be limited to some topics, which makes the role a
+  delegated administrator.
+- "Full access" is the `*` rule. Templates fill the editor with a writer,
+  reader, team owner, observer or administrator role to adjust.
+- "In words" reads the role back as it is being edited.
+
+Rule lines the controls cannot express are kept unchanged under "Rules
+written by hand". An example is allowing policy editing for `payments.**`
+while denying it for `payments.secret.**`.
 
 - **Check without saving** runs the edited role, or the edited document,
   through the same validation a save would. Every problem is listed at once.

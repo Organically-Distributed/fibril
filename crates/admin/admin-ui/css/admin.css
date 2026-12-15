@@ -2575,26 +2575,9 @@ html[data-theme="light"][data-flavor="carotene"] {
   width: 100%;
 }
 
-/* Rules get the room: the role column is wider than the user column, and a
-   long rule wraps inside its cell instead of pushing the row buttons out of
-   view. */
-.access-two {
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-}
-
-.access-two > .overview-panel {
-  margin-top: 0;
-}
-
-@media (max-width: 1100px) {
-  .access-two {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.access-rule {
-  font-size: 11.5px;
-  overflow-wrap: anywhere;
+.access-grants {
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 
 .access-row-actions {
@@ -2634,4 +2617,325 @@ html[data-theme="light"][data-flavor="carotene"] {
   cursor: pointer;
   font-size: 13px;
   font-weight: 600;
+}
+
+/* Role editor: everything with a fixed set of values is a control to
+   click. Only topic patterns are typed. */
+.access-editor-head {
+  align-items: end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 24px;
+}
+
+.access-editor-head input {
+  min-width: 220px;
+}
+
+.access-templates {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 12px;
+  gap: 8px;
+}
+
+.access-block-title {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  margin-bottom: 8px;
+  text-transform: uppercase;
+}
+
+.access-full {
+  font-size: 13px;
+}
+
+.access-rule-card {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--ok);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+}
+
+.access-rule-card.deny {
+  border-left-color: var(--bad);
+}
+
+.access-rule-head {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+}
+
+.access-push {
+  margin-left: auto;
+}
+
+.access-line {
+  align-items: flex-start;
+  display: flex;
+  gap: 12px;
+}
+
+.access-line-label {
+  color: var(--muted);
+  flex: none;
+  font-size: 12px;
+  padding-top: 4px;
+  width: 54px;
+}
+
+.access-line-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.access-chip {
+  background: transparent;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 2px 10px;
+}
+
+.access-chip:hover {
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+.access-chip.on {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+
+.access-link {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 2px 2px;
+  text-decoration: underline;
+}
+
+.access-link:hover {
+  color: var(--text);
+}
+
+.access-seg {
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-md);
+  display: inline-flex;
+  flex: none;
+  overflow: hidden;
+}
+
+.access-seg-btn {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 3px 11px;
+}
+
+.access-seg-btn + .access-seg-btn {
+  border-left: 1px solid var(--line-2);
+}
+
+.access-seg-btn.on {
+  background: var(--panel-2);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.access-seg-btn.on[data-tone="ok"] {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.access-seg-btn.on[data-tone="bad"] {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
+.access-patterns {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.access-pattern {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.access-pattern input {
+  font-size: 12.5px;
+  width: 240px;
+}
+
+.access-hint {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.access-hint[data-tone="bad"] {
+  color: var(--bad);
+}
+
+.access-tight {
+  margin-top: 4px;
+}
+
+.access-admin {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.access-admin-row {
+  align-items: center;
+  display: flex;
+  gap: 12px;
+}
+
+.access-admin-label {
+  font-size: 12.5px;
+  width: 250px;
+}
+
+.access-admin-scope {
+  border-left: 2px solid var(--line-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 2px 0 6px 4px;
+  padding-left: 12px;
+}
+
+.access-admin-scope .access-link {
+  align-self: flex-start;
+}
+
+.access-summary-small {
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.access-other {
+  display: grid;
+  gap: 10px 14px;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+}
+
+.access-words {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+}
+
+.access-words ul {
+  font-size: 13px;
+  line-height: 1.6;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+@media (max-width: 700px) {
+  .access-admin-row {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .access-admin-label {
+    width: auto;
+  }
+}
+
+/* Pick list under a text field: existing names to choose from. */
+.access-combo {
+  display: inline-block;
+  position: relative;
+}
+
+.settings-field > .access-combo {
+  display: block;
+  margin-top: auto;
+}
+
+.settings-field > .access-combo > input {
+  width: 100%;
+}
+
+.access-menu {
+  background: var(--panel-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow);
+  left: 0;
+  max-height: 280px;
+  min-width: 100%;
+  overflow-y: auto;
+  padding: 4px;
+  position: absolute;
+  top: calc(100% + 4px);
+  width: max-content;
+  z-index: 30;
+}
+
+.access-menu-head {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  padding: 6px 8px 2px;
+  text-transform: uppercase;
+}
+
+.access-menu-item {
+  align-items: baseline;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  font-size: 12.5px;
+  gap: 16px;
+  justify-content: space-between;
+  padding: 4px 8px;
+  text-align: left;
+  width: 100%;
+}
+
+.access-menu-item:hover,
+.access-menu-item.active {
+  background: var(--accent-soft);
+}
+
+.access-menu-note {
+  color: var(--muted);
+  font-size: 11.5px;
 }
