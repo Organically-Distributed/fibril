@@ -13,15 +13,17 @@
 //! while the client publishes and consumes. A fourth declares replicated
 //! Plexus streams through the public broker, checks that every node stores
 //! them as streams, and publishes to and reads each one through the public
-//! broker.
+//! broker. A fifth puts an access policy on the cluster and logs a service
+//! in with a token at the public broker: the token's role limit and its
+//! revocation hold on a queue a private broker owns.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fibril_client::{
-    Client, ClientOptions, FibrilError, NewMessage, QueueConfig, StreamConfig, SubEvent,
-    Subscription,
+    Client, ClientOptions, CloseReason, FibrilError, NewMessage, QueueConfig, StreamConfig,
+    SubEvent, Subscription,
 };
 
 use tokio::process::{Child, Command};
@@ -943,4 +945,227 @@ async fn run_stream_scenario(root: &Path, nodes: &mut [Node]) {
         eprintln!("{topic}: published and read back through the public broker");
     }
     client.shutdown().await;
+}
+
+/// Access control through the public broker, on a queue a private broker
+/// owns. The protocol tests cover the owner's own check with a scripted
+/// setup. This one runs the real thing end to end: users, the policy and a
+/// service token are created through the admin API of the public broker,
+/// reach every node through coordination, and a token login at the public
+/// broker is held to its roles and ends when the token is revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn access_rules_and_tokens_hold_through_the_gateway() {
+    let _permit = common::BOOT_PERMITS.acquire_many(3).await.unwrap();
+    let root = common::temp_root("fibril-private-nodes", "access");
+    let raft: [String; 3] = std::array::from_fn(|_| common::free_loopback_addr().to_string());
+    let nodes = vec![
+        spawn_node(&root, 1, true, &raft),
+        spawn_node(&root, 2, true, &raft),
+        spawn_node(&root, 3, false, &raft),
+    ];
+
+    let result = tokio::time::timeout(Duration::from_secs(300), run_access_scenario(&nodes)).await;
+    if !matches!(result, Ok(())) {
+        for node in &nodes {
+            let log = std::fs::read_to_string(&node.log).unwrap_or_default();
+            let tail: Vec<&str> = log.lines().rev().take(60).collect();
+            eprintln!("---- {} log tail ----", node.name);
+            for line in tail.into_iter().rev() {
+                eprintln!("{line}");
+            }
+        }
+        panic!("scenario failed or timed out: {result:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Send an admin request until it succeeds. Right after boot the cluster
+/// may not accept writes yet.
+async fn admin_until_ok(
+    what: &str,
+    request: impl Fn() -> reqwest::RequestBuilder,
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let outcome = match request().send().await {
+            Ok(response) if response.status().is_success() => {
+                return response.json().await.unwrap_or(serde_json::Value::Null);
+            }
+            Ok(response) => format!(
+                "{} {}",
+                response.status(),
+                response.text().await.unwrap_or_default()
+            ),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            Instant::now() < deadline,
+            "{what} never succeeded: {outcome}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Connect until the broker accepts the login. A user or token created on
+/// one node takes a moment to be known on the others.
+async fn connect_until_accepted(broker: &str, user: &str, secret: &str) -> Client {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let attempt = ClientOptions::new()
+            .auth(user, secret)
+            .publish_timeout_ms(30_000)
+            .connect(broker)
+            .await;
+        match attempt {
+            Ok(client) => return client,
+            Err(err) => {
+                assert!(Instant::now() < deadline, "{user} could not log in: {err}");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    }
+}
+
+async fn run_access_scenario(nodes: &[Node]) {
+    let public = nodes[2].broker.clone();
+    let public_admin = nodes[2].admin.clone();
+    wait_until(
+        "three registered brokers",
+        Duration::from_secs(60),
+        || async {
+            admin_topology(&public_admin).await.is_some_and(|t| {
+                t["coordination"]["nodes"]
+                    .as_array()
+                    .is_some_and(|nodes| nodes.len() == 3)
+            })
+        },
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+    let api = format!("http://{public_admin}/admin/api");
+    admin_until_ok("creating alice", || {
+        http.post(format!("{api}/users"))
+            .json(&serde_json::json!({ "username": "alice", "password": "alice-pass" }))
+    })
+    .await;
+    admin_until_ok("creating the service user", || {
+        http.post(format!("{api}/users"))
+            .json(&serde_json::json!({ "username": "svc", "service": true }))
+    })
+    .await;
+    admin_until_ok("storing the policy", || {
+        http.put(format!("{api}/access")).json(&serde_json::json!({
+            "expected_version": 0,
+            "policy": {
+                "roles": {
+                    "ops": { "allow": ["*"] },
+                    "producer": { "allow": ["publish, declare: jobs.**"] },
+                    "worker": { "allow": ["consume: jobs.**"] }
+                },
+                "users": { "alice": ["ops"], "svc": ["producer", "worker"] }
+            }
+        }))
+    })
+    .await;
+
+    let alice = connect_until_accepted(&public, "alice", "alice-pass").await;
+    let topics: Vec<String> = (0..8).map(|i| format!("jobs.{i}")).collect();
+    declare_queues(&alice, &topics).await;
+    let topic = topic_with_private_owner("queue", &topics, || async {
+        assignments(&public_admin)
+            .await
+            .into_iter()
+            .map(|(topic, (owner, _))| (topic, owner))
+            .collect()
+    })
+    .await;
+    eprintln!("{topic} is owned by a private broker");
+
+    // A token limited to one of the two roles of its user.
+    let created = admin_until_ok("creating the token", || {
+        http.post(format!("{api}/users/svc/tokens"))
+            .json(&serde_json::json!({ "label": "worker", "roles": ["worker"] }))
+    })
+    .await;
+    let token_id = created["id"].as_str().expect("token id").to_string();
+    let token = created["token"].as_str().expect("token").to_string();
+    let service = connect_until_accepted(&public, "svc", &token).await;
+
+    // `svc` may publish here, this token may not. The refusal names the
+    // token, so it was decided for the token login and not for the user.
+    let refused = service
+        .publisher(&topic)
+        .unwrap()
+        .publish_confirmed(NewMessage::text("refused"))
+        .await;
+    match refused {
+        Err(FibrilError::Failure { code: 403, msg }) => assert!(
+            msg.contains(&format!("(token `{token_id}` is limited to roles worker)")),
+            "{msg}"
+        ),
+        other => panic!("the limited token should be refused a publish, got {other:?}"),
+    }
+
+    // It consumes through the public broker from the private owner.
+    let mut sub = service
+        .subscribe(&topic)
+        .unwrap()
+        .prefetch(4)
+        .sub()
+        .await
+        .expect("the worker token consumes through the public broker");
+    let mut want = BTreeSet::new();
+    for i in 0..3 {
+        let payload = format!("{topic}/{i}");
+        publish_until_confirmed(&alice, &topic, &payload).await;
+        want.insert(payload);
+    }
+    consume_until(&mut sub, &want, Duration::from_secs(60)).await;
+
+    // The public broker recorded the refusal under the token's principal.
+    let audit = admin_until_ok("reading the audit", || http.get(format!("{api}/audit"))).await;
+    let actor = format!("svc token:{token_id}");
+    assert!(
+        audit["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["kind"] == "client_refused" && entry["actor"] == actor.as_str()),
+        "{audit:#}"
+    );
+
+    // Revoking the token ends the forwarded subscription without a request
+    // from the client, and the token no longer logs in.
+    let revoked = http
+        .delete(format!("{api}/users/svc/tokens/{token_id}"))
+        .send()
+        .await
+        .expect("revoke");
+    assert!(revoked.status().is_success(), "{}", revoked.status());
+    let closed = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let SubEvent::Closed(reason) = sub.recv().await {
+                break reason;
+            }
+        }
+    })
+    .await
+    .expect("the subscription closes after the token is revoked");
+    assert!(
+        matches!(&closed, CloseReason::Forbidden { message } if message.contains("was revoked")),
+        "{closed:?}"
+    );
+    assert!(
+        ClientOptions::new()
+            .auth("svc", &token)
+            .connect(&public)
+            .await
+            .is_err()
+    );
+
+    // Nothing else is disturbed: the administrator still works.
+    publish_until_confirmed(&alice, &topic, "after the revocation").await;
+    service.shutdown().await;
+    alice.shutdown().await;
 }

@@ -10,6 +10,9 @@ use std::{
 };
 
 use fibril_broker::{
+    access::PolicyDocument,
+    access_store::{AccessGate, AccessPolicyManager, PolicyChange},
+    auth_store::{TokenRecord, UserStoreManager, token_principal},
     broker::{Broker, BrokerConfig, StaticQueueOwnership, StreamOpenConfig, StreamOwnership},
     queue_engine::StromaEngine,
     stream::StreamDurability,
@@ -31,7 +34,7 @@ use fibril_protocol::v1::{
     replication::ProtocolOwnerPeerAuth,
     wire,
 };
-use fibril_util::{StaticAuthHandler, unix_millis};
+use fibril_util::{AuthDecision, AuthHandler, StaticAuthHandler, unix_millis};
 use futures::{SinkExt, StreamExt};
 use stroma_core::{KeratinConfig, SnapshotConfig, StromaKeratinConfig, TempDir};
 use tokio::net::{TcpListener, TcpStream};
@@ -2231,4 +2234,274 @@ async fn a_gateway_without_a_route_yet_answers_503() {
     let reply = recv(&mut client).await;
     assert_eq!(reply.opcode, Op::SubscribeErr as u16);
     assert_eq!(error_of(&reply).code, ERR_UNAVAILABLE);
+}
+
+/// Gateway authentication that admits everyone under a fixed principal, the
+/// way a user store answers a service token login: the principal names the
+/// user and the token, not the username alone.
+struct PrincipalAuth(String);
+
+#[async_trait::async_trait]
+impl AuthHandler for PrincipalAuth {
+    async fn verify(&self, _username: &str, _password: &str) -> bool {
+        true
+    }
+
+    async fn decide(
+        &self,
+        _username: &str,
+        _password: &str,
+        _peer: Option<std::net::IpAddr>,
+    ) -> AuthDecision {
+        AuthDecision::AllowAs {
+            principal: self.0.clone(),
+        }
+    }
+}
+
+/// A client connection to the gateway that logged in and is known there as
+/// `principal`.
+async fn client_known_as(gateway: &Gateway, principal: &str) -> Conn {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (server, peer) = listener.accept().await.unwrap();
+    let stats = ConnectionStats::new();
+    let conn_id = stats.add_connection(peer, Instant::now(), false);
+    let topology: Arc<dyn ClientTopologySource> = gateway.topology.clone();
+    tokio::spawn(handle_connection(
+        server,
+        Some(peer),
+        gateway.broker.clone(),
+        TcpStats::new(10),
+        stats,
+        conn_id,
+        Some(PrincipalAuth(principal.to_string())),
+        None,
+        gateway.settings.clone(),
+        Some(topology),
+        None,
+        None,
+    ));
+    let mut conn = plain_conn(client);
+    hello(&mut conn).await;
+    authenticate(&mut conn, "anyone", "anything").await;
+    conn
+}
+
+fn policy(json: serde_json::Value) -> Option<PolicyDocument> {
+    Some(serde_json::from_value(json).expect("policy document"))
+}
+
+/// Send a confirmed publish and return the owner's refusal.
+async fn refused_publish(conn: &mut Conn, request_id: u64, topic: &str) -> ErrorMsg {
+    conn.send(publish_frame(request_id, topic, b"x", true))
+        .await
+        .unwrap();
+    loop {
+        let reply = recv(conn).await;
+        if reply.request_id == request_id {
+            assert_ne!(reply.opcode, Op::PublishOk as u16, "publish was accepted");
+            return error_of(&reply);
+        }
+    }
+}
+
+/// Send a confirmed publish on a session that holds one subscription and
+/// has just lost its access. The owner sweeps the session before it handles
+/// the request, so the close of the subscription and the refusal of the
+/// publish both arrive, in either order.
+async fn refusal_and_forbidden_close(
+    conn: &mut Conn,
+    request_id: u64,
+    topic: &str,
+    sub_id: u64,
+) -> (ErrorMsg, String) {
+    conn.send(publish_frame(request_id, topic, b"x", true))
+        .await
+        .unwrap();
+    let (mut refused, mut closed) = (None, None);
+    while refused.is_none() || closed.is_none() {
+        let frame = recv(conn).await;
+        if frame.opcode == Op::SubscriptionClosed as u16 {
+            let notice = wire::decode_subscription_closed(&frame).unwrap();
+            assert_eq!(notice.sub_id, sub_id);
+            assert_eq!(notice.code, ReasonCode::Forbidden);
+            closed = Some(notice.message);
+        } else if frame.request_id == request_id {
+            assert_ne!(frame.opcode, Op::PublishOk as u16, "publish was accepted");
+            refused = Some(error_of(&frame));
+        }
+    }
+    (refused.unwrap(), closed.unwrap())
+}
+
+/// The owner of a forwarded session decides by the user the public broker
+/// authenticated, not by the node principal the session itself logged in
+/// with. The gateway here has no policy at all, which is the furthest a
+/// public broker can lag behind, so every refusal below is the owner's and
+/// reaches the client unchanged.
+#[tokio::test]
+async fn the_owner_checks_a_forwarded_session_as_its_acting_user() {
+    let (owner_broker, _owner_dir) = open_broker(true).await;
+    let engine = owner_broker.engine();
+    let access = Arc::new(
+        AccessPolicyManager::load_from_stroma_engine(&engine)
+            .await
+            .expect("load policy"),
+    );
+    let users = Arc::new(
+        UserStoreManager::load_from_stroma_engine(&engine, &[])
+            .await
+            .expect("load users"),
+    );
+    let roles = serde_json::json!({
+        "writer": { "allow": ["publish, consume: orders.**"] },
+        "reader": { "allow": ["consume: orders.**"] },
+        "billing": { "allow": ["publish, consume: billing.**"] }
+    });
+    let stored = access
+        .replace(
+            0,
+            policy(serde_json::json!({
+                "roles": roles,
+                "users": {
+                    "alice": ["writer"],
+                    "bob": ["billing"],
+                    "svc": ["writer", "reader"]
+                }
+            })),
+            PolicyChange::now("test", "first policy"),
+        )
+        .await
+        .expect("store policy");
+    users.add_service_user("svc").await.expect("service user");
+    let token = TokenRecord::mint(
+        "reader only",
+        Some(vec!["reader".to_string()]),
+        "test",
+        unix_millis() + 60_000,
+    );
+    users
+        .add_token("svc", &token.id, token.record.clone())
+        .await
+        .expect("add token");
+
+    let owner_addr = serve_owner_with(
+        owner_broker.clone(),
+        ConnectionSettings::new(Some(60))
+            .with_access(AccessGate::new(access.clone(), users.clone())),
+    )
+    .await;
+    let gateway = gateway(owner_addr, RoutingLimits::default()).await;
+
+    // A user the owner's policy allows works through the gateway.
+    let mut alice = client_known_as(&gateway, "alice").await;
+    alice
+        .send(subscribe_frame(20, "orders.eu", 4))
+        .await
+        .unwrap();
+    let reply = recv(&mut alice).await;
+    assert_eq!(
+        reply.opcode,
+        Op::SubscribeOk as u16,
+        "{:?}",
+        try_decode::<ErrorMsg>(&reply)
+    );
+    let alice_sub: SubscribeOk = try_decode(&reply).unwrap();
+    alice
+        .send(publish_frame(21, "orders.eu", b"first", true))
+        .await
+        .unwrap();
+    let (mut confirmed, mut delivered) = (false, false);
+    while !(confirmed && delivered) {
+        let frame = recv(&mut alice).await;
+        match frame.opcode {
+            x if x == Op::PublishOk as u16 => confirmed = true,
+            x if x == Op::Deliver as u16 => delivered = true,
+            other => panic!(
+                "unexpected opcode {other}: {:?}",
+                try_decode::<ErrorMsg>(&frame)
+            ),
+        }
+    }
+
+    // A user without a rule for the topic is refused by the owner, with
+    // the owner's explanation.
+    let mut bob = client_known_as(&gateway, "bob").await;
+    let refusal = refused_publish(&mut bob, 30, "orders.eu").await;
+    assert_eq!(refusal.code, 403, "{refusal:?}");
+    assert!(refusal.message.contains("publish"), "{refusal:?}");
+    bob.send(subscribe_frame(31, "orders.eu", 1)).await.unwrap();
+    let reply = recv(&mut bob).await;
+    assert_eq!(reply.opcode, Op::SubscribeErr as u16);
+    assert_eq!(error_of(&reply).code, 403);
+    // The same session is not refused wholesale.
+    bob.send(publish_frame(32, "billing.invoices", b"x", true))
+        .await
+        .unwrap();
+    assert_eq!(recv(&mut bob).await.opcode, Op::PublishOk as u16);
+
+    // A client the gateway did not authenticate has no user. The owner
+    // must not fall back to the node principal of the upstream session,
+    // which would let it through.
+    let mut nobody = gateway.client().await;
+    assert_eq!(
+        refused_publish(&mut nobody, 40, "orders.eu").await.code,
+        403
+    );
+
+    // A token login is forwarded as its principal, so the owner holds it
+    // to the roles the token carries: `svc` may publish, this token only
+    // consumes.
+    let as_token = token_principal("svc", &token.id);
+    let mut service = client_known_as(&gateway, &as_token).await;
+    service
+        .send(subscribe_frame(50, "orders.us", 1))
+        .await
+        .unwrap();
+    let reply = recv(&mut service).await;
+    assert_eq!(
+        reply.opcode,
+        Op::SubscribeOk as u16,
+        "{:?}",
+        try_decode::<ErrorMsg>(&reply)
+    );
+    let service_sub: SubscribeOk = try_decode(&reply).unwrap();
+    let refusal = refused_publish(&mut service, 51, "orders.us").await;
+    assert_eq!(refusal.code, 403);
+    assert!(
+        refusal.message.contains("is limited to roles reader"),
+        "{refusal:?}"
+    );
+
+    // Revoking the token on the owner closes the forwarded subscription.
+    // The owner notices on the session's next event, here a publish.
+    users
+        .revoke_token("svc", &token.id)
+        .await
+        .expect("revoke token");
+    let (refused, closed) =
+        refusal_and_forbidden_close(&mut service, 52, "orders.us", service_sub.sub_id).await;
+    assert_eq!(refused.code, 403);
+    assert!(refused.message.contains("was revoked"), "{refused:?}");
+    assert!(closed.contains("was revoked"), "{closed}");
+
+    // A policy change on the owner reaches an open forwarded session the
+    // same way: alice loses `orders.**` and her subscription closes.
+    access
+        .replace(
+            stored.version,
+            policy(serde_json::json!({
+                "roles": roles,
+                "users": { "alice": ["billing"], "bob": ["billing"] }
+            })),
+            PolicyChange::now("test", "alice moves to billing"),
+        )
+        .await
+        .expect("replace policy");
+    let (refused, closed) =
+        refusal_and_forbidden_close(&mut alice, 22, "orders.eu", alice_sub.sub_id).await;
+    assert_eq!(refused.code, 403);
+    assert!(closed.contains("consume"), "{closed}");
 }

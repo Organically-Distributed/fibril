@@ -273,8 +273,15 @@ MCP server.
 - **Forwarded sessions.** The public broker checks before forwarding, to reject
   early, and the owner checks again against the acting user, as the
   authoritative decision. A 403 from the owner is relayed unchanged. Both
-  checks are in place and share the code path of a direct connection, but no
-  test drives them through a forwarded session yet.
+  checks share the code path of a direct connection. Two tests drive them
+  through a forwarded session. A protocol test puts a gateway with no
+  policy in front of an owner with one, so every refusal is the owner's:
+  it covers a user without a rule, a client the gateway did not
+  authenticate (which must not pass as the node principal of the upstream
+  session), a token limited to some roles, and the close of a forwarded
+  subscription after a token revocation and after a policy change. A
+  cluster test runs three brokers and logs a service in with a token at the
+  public one, on a queue a private broker owns.
 - **Admin API and dashboard.** Each route maps to an action. Listings include
   only topics the user may `view`, and the dashboard hides controls the user
   cannot use.
@@ -451,7 +458,7 @@ per topic, so a listing costs one policy read however many topics it holds.
    `Forbidden` close reason, in the broker and all clients.
 4. Admin API and dashboard enforcement, filtered listings, and the policy
    editor with the check box (implemented, see above for what is left).
-5. Forwarded session checks on both ends.
+5. Forwarded session checks on both ends (implemented and tested).
 6. `fibrilctl access` commands and the effective access view (both
    implemented, see the operator guide).
 7. The audit of allowed destructive and administrative actions
