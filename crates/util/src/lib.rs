@@ -175,7 +175,14 @@ pub fn init_tracing_dbg() {
 #[derive(Debug, Clone)]
 pub enum AuthDecision {
     Allow,
-    Deny { message: String },
+    /// Allowed under a principal other than the bare username, such as a
+    /// service token login, whose principal also names the token.
+    AllowAs {
+        principal: String,
+    },
+    Deny {
+        message: String,
+    },
 }
 
 #[async_trait::async_trait]

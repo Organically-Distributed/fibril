@@ -3072,3 +3072,33 @@ html[data-theme="light"][data-flavor="carotene"] {
   gap: 6px;
   white-space: nowrap;
 }
+
+/* A new token is shown once. The box is set apart so it is not taken for
+   part of the form, and the token wraps instead of scrolling out of view. */
+.access-token-reveal {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  font-size: 12.5px;
+  margin-top: 14px;
+  padding: 12px 14px;
+}
+
+.access-token-reveal p {
+  margin: 0 0 10px;
+}
+
+.access-token-line {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.access-token-line code {
+  flex: 1 1 320px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}

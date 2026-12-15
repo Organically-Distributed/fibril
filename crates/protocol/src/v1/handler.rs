@@ -4040,18 +4040,26 @@ where
                             )
                             .await;
 
-                        match decision {
-                            fibril_util::AuthDecision::Allow => {
+                        // A token login is known by a principal that also
+                        // names the token, so its limits follow it.
+                        let login = match decision {
+                            fibril_util::AuthDecision::Allow => Ok(auth_frame.username.clone()),
+                            fibril_util::AuthDecision::AllowAs { principal } => Ok(principal),
+                            fibril_util::AuthDecision::Deny { message } => Err(message),
+                        };
+
+                        match login {
+                            Ok(login_principal) => {
                                 {
                                     let mut state = logical.state.lock().await;
                                     state.authenticated = true;
                                     if auth_frame.username
                                         != fibril_broker::auth_store::NODE_PRINCIPAL
                                     {
-                                        state.principal = Some(auth_frame.username.clone());
-                                        session_principal = Some(auth_frame.username.clone());
+                                        state.principal = Some(login_principal.clone());
+                                        session_principal = Some(login_principal.clone());
                                     }
-                                    authenticated_principal = Some(auth_frame.username.clone());
+                                    authenticated_principal = Some(login_principal);
                                 }
                                 // Decisions remembered for the session's
                                 // earlier user do not carry over.
@@ -4062,7 +4070,7 @@ where
                                     .await?;
                                 connection_stats.set_connection_auth(&conn_id, true);
                             }
-                            fibril_util::AuthDecision::Deny { message } => {
+                            Err(message) => {
                                 frame_tx_high_prio
                                     .send(try_encode(
                                         Op::AuthErr,

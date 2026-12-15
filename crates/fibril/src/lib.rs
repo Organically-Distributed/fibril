@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fibril_admin::{
-    AdminConfig, AdminServer, AdminServerError, AdminUserInfo, CoordinationMembershipManager,
+    AdminConfig, AdminNewToken, AdminServer, AdminServerError, AdminTokenInfo, AdminUserInfo,
+    CoordinationMembershipManager, NewTokenSpec,
     RuntimeSettingsClusterStore, RuntimeSettingsClusterUpdateOutcome, StartupConfigSummary,
     UserAdmin,
 };
@@ -2833,6 +2834,71 @@ impl UserAdmin for LocalUserAdmin {
             .await
             .map_err(|err| err.to_string())
     }
+
+    async fn add_service_user(&self, username: &str) -> Result<(), String> {
+        self.store
+            .add_service_user(username)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn list_tokens(&self, username: &str) -> Result<Vec<AdminTokenInfo>, String> {
+        list_tokens(&self.store, username)
+    }
+
+    async fn create_token(
+        &self,
+        username: &str,
+        spec: NewTokenSpec,
+    ) -> Result<AdminNewToken, String> {
+        let minted = mint_token(spec);
+        self.store
+            .add_token(username, &minted.id, minted.record)
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(AdminNewToken {
+            token: minted.text,
+            id: minted.id,
+            expires_ms: minted.expires_ms,
+        })
+    }
+
+    async fn revoke_token(&self, username: &str, id: &str) -> Result<(), String> {
+        self.store
+            .revoke_token(username, id)
+            .await
+            .map_err(|err| err.to_string())
+    }
+}
+
+/// A minted token with its expiry kept beside the record, which moves into
+/// the document.
+struct MintedToken {
+    id: String,
+    text: String,
+    expires_ms: u64,
+    record: fibril_broker::auth_store::TokenRecord,
+}
+
+fn mint_token(spec: NewTokenSpec) -> MintedToken {
+    let minted = fibril_broker::auth_store::TokenRecord::mint(
+        &spec.label,
+        spec.roles,
+        &spec.created_by,
+        spec.expires_ms,
+    );
+    MintedToken {
+        id: minted.id,
+        text: minted.text,
+        expires_ms: spec.expires_ms,
+        record: minted.record,
+    }
+}
+
+fn list_tokens(store: &UserStoreManager, username: &str) -> Result<Vec<AdminTokenInfo>, String> {
+    store
+        .list_tokens(username)
+        .ok_or_else(|| format!("unknown user `{username}`"))
 }
 
 /// User management through the cluster-authoritative document: edits CAS
@@ -2897,7 +2963,10 @@ impl UserAdmin for GanglionUserAdmin {
     async fn upsert_user(&self, username: &str, password: &str) -> Result<(), String> {
         let password_hash =
             fibril_broker::auth_store::hash_password(password).map_err(|err| err.to_string())?;
-        let username = username.to_string();
+        // The same rules as on a standalone broker. Token logins rely on a
+        // username never containing whitespace.
+        let username = fibril_broker::auth_store::validate_username(username)
+            .map_err(|err| err.to_string())?;
         self.mutate_cluster(move |document| {
             let now = fibril_util::unix_millis();
             document
@@ -2911,6 +2980,7 @@ impl UserAdmin for GanglionUserAdmin {
                     password_hash: password_hash.clone(),
                     created_ms: now,
                     updated_ms: now,
+                    tokens: Default::default(),
                 });
             Ok(())
         })
@@ -2927,6 +2997,50 @@ impl UserAdmin for GanglionUserAdmin {
         })
         .await
     }
+
+    async fn add_service_user(&self, username: &str) -> Result<(), String> {
+        let username = username.to_string();
+        self.mutate_cluster(move |document| {
+            document
+                .add_service_user(&username)
+                .map_err(|err| err.to_string())
+        })
+        .await
+    }
+
+    async fn list_tokens(&self, username: &str) -> Result<Vec<AdminTokenInfo>, String> {
+        list_tokens(&self.local, username)
+    }
+
+    async fn create_token(
+        &self,
+        username: &str,
+        spec: NewTokenSpec,
+    ) -> Result<AdminNewToken, String> {
+        let minted = mint_token(spec);
+        let (username, id, record) = (username.to_string(), minted.id.clone(), minted.record);
+        self.mutate_cluster(move |document| {
+            document
+                .add_token(&username, &id, record.clone())
+                .map_err(|err| err.to_string())
+        })
+        .await?;
+        Ok(AdminNewToken {
+            token: minted.text,
+            id: minted.id,
+            expires_ms: minted.expires_ms,
+        })
+    }
+
+    async fn revoke_token(&self, username: &str, id: &str) -> Result<(), String> {
+        let (username, id) = (username.to_string(), id.to_string());
+        self.mutate_cluster(move |document| {
+            document
+                .revoke_token(&username, &id)
+                .map_err(|err| err.to_string())
+        })
+        .await
+    }
 }
 
 fn user_infos(store: &UserStoreManager) -> Vec<AdminUserInfo> {
@@ -2937,6 +3051,8 @@ fn user_infos(store: &UserStoreManager) -> Vec<AdminUserInfo> {
             username: user.username,
             created_ms: user.created_ms,
             updated_ms: user.updated_ms,
+            has_password: user.has_password,
+            tokens: user.tokens,
         })
         .collect()
 }

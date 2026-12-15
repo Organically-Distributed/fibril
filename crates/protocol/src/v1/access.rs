@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use fibril_broker::access::{Action, ActionSet, DEFAULT_GROUP, Resource};
 use fibril_broker::access_store::{AccessGate, AccessGeneration};
+use fibril_broker::auth_store::is_token_principal;
 
 /// Topics remembered per connection before the map is dropped and rebuilt.
 /// Far above what one connection uses, it only bounds memory against a
@@ -39,6 +40,10 @@ pub(crate) struct ConnectionAccess {
     allowed: HashMap<String, Vec<GroupDecisions>>,
     /// Refusals already in the audit, as action and `topic/group`.
     audited: HashSet<(Action, String)>,
+    /// When the service token this connection logged in with expires, known
+    /// once a check has passed. Expiry changes nothing in the policy or the
+    /// user list, so remembered decisions need a deadline of their own.
+    token_expires_ms: Option<u64>,
 }
 
 impl ConnectionAccess {
@@ -54,6 +59,7 @@ impl ConnectionAccess {
             generation,
             allowed: HashMap::new(),
             audited: HashSet::new(),
+            token_expires_ms: None,
         }
     }
 
@@ -66,7 +72,7 @@ impl ConnectionAccess {
         };
         let current = gate.generation();
         if current == self.generation {
-            return false;
+            return self.token_expired();
         }
         self.generation = current;
         self.allowed.clear();
@@ -79,6 +85,21 @@ impl ConnectionAccess {
     pub(crate) fn forget(&mut self) {
         self.allowed.clear();
         self.audited.clear();
+        self.token_expires_ms = None;
+    }
+
+    /// Whether the connection's token just passed its expiry. True once:
+    /// remembered decisions are dropped, and every later check goes to the
+    /// gate, which refuses an expired token.
+    fn token_expired(&mut self) -> bool {
+        let expired = self
+            .token_expires_ms
+            .is_some_and(|at| fibril_util::unix_millis() >= at);
+        if expired {
+            self.token_expires_ms = None;
+            self.allowed.clear();
+        }
+        expired
     }
 
     /// Put a refusal in the audit, once per action and resource for the
@@ -136,8 +157,20 @@ impl ConnectionAccess {
         let Some(gate) = &self.gate else {
             return Ok(());
         };
-        if !self.generation.enforcing() {
+        // A token login is checked even with no policy in effect, since the
+        // token itself can be revoked or expire.
+        let token = principal.is_some_and(is_token_principal);
+        if !self.generation.enforcing() && !token {
             return Ok(());
+        }
+        // Written out over the fields, since `gate` borrows `self` here.
+        if token
+            && self
+                .token_expires_ms
+                .is_some_and(|at| fibril_util::unix_millis() >= at)
+        {
+            self.token_expires_ms = None;
+            self.allowed.clear();
         }
         let group = group.unwrap_or(DEFAULT_GROUP);
         if let Some(groups) = self.allowed.get(topic)
@@ -152,6 +185,9 @@ impl ConnectionAccess {
         {
             self.audit_refusal(principal, action, topic, group, &message);
             return Err(message);
+        }
+        if token && self.token_expires_ms.is_none() {
+            self.token_expires_ms = principal.and_then(|principal| gate.token_expiry(principal));
         }
 
         if self.allowed.len() >= MAX_REMEMBERED_TOPICS && !self.allowed.contains_key(topic) {

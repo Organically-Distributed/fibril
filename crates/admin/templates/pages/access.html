@@ -151,6 +151,76 @@
   <div id="eff-result" class="access-eff" hidden></div>
 </section>
 
+<section class="overview-panel" aria-label="Service tokens">
+  <div class="overview-panel-heading">
+    <h5>Service tokens</h5>
+    <p>A token logs a service in as its user, with the token as the password.
+      It can be limited to some of the user's roles, it expires, and it can
+      be revoked at once.</p>
+  </div>
+  <p class="queue-group-note" id="tok-locked" hidden>Tokens are managed by
+    administrators who hold every action.</p>
+  <div id="tok-body">
+    <div class="settings-inline-form">
+      <label class="settings-field">
+        <span class="settings-label">User</span>
+        <input id="tok-user" autocomplete="off" spellcheck="false">
+      </label>
+      <button class="btn btn-primary" id="tok-show" type="button">Show tokens</button>
+    </div>
+    <p class="queue-group-note" id="tok-note"></p>
+    <div id="tok-panel" hidden>
+      <div class="queue-table-wrap">
+        <table class="table table-compact metric-table">
+          <thead>
+            <tr><th>Token</th><th>Label</th><th>Roles</th><th>Created</th><th>Expires</th>
+              <th title="The last login with the token on this node, since the node started.">Last used here</th><th></th></tr>
+          </thead>
+          <tbody id="tok-rows"></tbody>
+        </table>
+      </div>
+      <p class="queue-group-note" id="tok-empty" hidden>This user has no tokens.</p>
+
+      <div class="access-form">
+        <label class="settings-field">
+          <span class="settings-label">Label</span>
+          <input id="tok-label" autocomplete="off" maxlength="64" placeholder="What the token is for">
+        </label>
+        <div class="settings-field">
+          <span class="settings-label">Roles</span>
+          <div id="tok-roles" class="access-role-picks"></div>
+        </div>
+        <label class="settings-field">
+          <span class="settings-label">Expires in</span>
+          <select id="tok-expires">
+            <option value="2592000">30 days</option>
+            <option value="7776000" selected>90 days</option>
+            <option value="15552000">180 days</option>
+            <option value="31536000">1 year</option>
+            <option value="63072000">2 years</option>
+          </select>
+        </label>
+        <div class="settings-actions">
+          <button class="btn btn-primary" id="tok-create" type="button">Create token</button>
+        </div>
+        <p id="tok-message" class="op-message"></p>
+      </div>
+
+      <div id="tok-reveal" class="access-token-reveal" hidden>
+        <p><strong>Copy the token now.</strong> It is shown this once and cannot
+          be recovered. The service logs in as
+          <span class="mono" id="tok-reveal-user"></span> with the token as its
+          password.</p>
+        <div class="access-token-line">
+          <code id="tok-reveal-text"></code>
+          <button class="btn btn-sm btn-primary" id="tok-copy" type="button">Copy</button>
+          <button class="btn btn-sm" id="tok-reveal-done" type="button">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section class="overview-panel" aria-label="Check">
   <div class="overview-panel-heading">
     <h5>Check</h5>
@@ -236,6 +306,10 @@ const signedInUser = $("access-root").dataset.caller || "";
 // and never overwritten by the periodic refresh.
 let view = { version: 0, policy: null, root_editors: [] };
 let knownUsers = null;
+// Unexpired tokens per user, and the users with no password, both from the
+// user list.
+let tokenCounts = new Map();
+let servicePrincipals = new Set();
 let knownTopics = [];
 // Queues as [topic, group] pairs, for the per-queue rows of the effective
 // access view.
@@ -356,17 +430,30 @@ function renderUsers() {
     const missing = exists && !exists.has(name)
       ? ' <span class="chip-warn" title="The policy names this user, but the broker has no such user.">no such user</span>'
       : "";
+    const service = servicePrincipals.has(name)
+      ? ' <span class="chip-plain" title="A service user: no password, it logs in with tokens.">service</span>'
+      : "";
+    const count = tokenCounts.get(name) || 0;
+    const tokens = exists && exists.has(name)
+      ? `<button class="btn btn-sm user-tokens" data-user="${escapeHtml(name)}" type="button" title="Service tokens of this user">Tokens${count ? ` (${count})` : ""}</button> `
+      : "";
     return `<tr>
-      <td class="mono">${escapeHtml(name)}${missing}</td>
+      <td class="mono">${escapeHtml(name)}${missing}${service}</td>
       <td>${roles.length ? chips(roles, "chip-plain") : '<span class="chip-bad">no roles</span>'}</td>
       <td class="text-right access-row-actions">
-        <button class="btn btn-sm user-access" data-user="${escapeHtml(name)}" type="button" title="List what this user can do">Access</button>
+        ${tokens}<button class="btn btn-sm user-access" data-user="${escapeHtml(name)}" type="button" title="List what this user can do">Access</button>
         <button class="btn btn-sm user-edit" data-user="${escapeHtml(name)}" type="button">Edit</button>
       </td>
     </tr>`;
   }).join("");
   document.querySelectorAll(".user-edit").forEach((btn) => {
     btn.addEventListener("click", () => loadUser(btn.dataset.user));
+  });
+  document.querySelectorAll(".user-tokens").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("tok-user").value = btn.dataset.user;
+      showTokens(true);
+    });
   });
   document.querySelectorAll(".user-access").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1074,6 +1161,8 @@ function adopt(next) {
   // The view on screen follows the policy, so it never shows access that a
   // save a moment ago took away.
   if (effShown && effShown === $("eff-user").value.trim()) showEffective(false);
+  // The roles a token can be limited to follow the policy as well.
+  if (tokUser) renderTokenRoles();
 }
 
 async function refresh() {
@@ -1087,6 +1176,12 @@ async function refresh() {
   ]);
   if (!pageActive()) return;
   knownUsers = Array.isArray(users) ? users.map((u) => u.username) : null;
+  tokenCounts = new Map((Array.isArray(users) ? users : []).map((u) => [u.username, u.tokens || 0]));
+  servicePrincipals = new Set((Array.isArray(users) ? users : []).filter((u) => u.has_password === false).map((u) => u.username));
+  // Tokens live in the user list, which is open to full administrators.
+  $("tok-locked").hidden = knownUsers !== null;
+  $("tok-body").hidden = knownUsers === null;
+  if (tokUser && tokUser === $("tok-user").value.trim()) showTokens(false);
   refreshTopics();
   if (!policy) {
     const state = $("access-state");
@@ -1350,6 +1445,169 @@ $("access-start").addEventListener("click", () => {
   describeDraft();
 });
 
+// ---- service tokens ----
+
+// The user whose tokens are on screen.
+let tokUser = "";
+let tokSeq = 0;
+
+function fmtAt(ms) {
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(ms));
+}
+
+// Rebuilt whenever the policy or the user changes, keeping the ticks made
+// so far. A token can only be limited to roles its user holds.
+function renderTokenRoles() {
+  const box = $("tok-roles");
+  const roles = view.policy?.users?.[tokUser] || [];
+  const all = $("tok-all") ? $("tok-all").checked : true;
+  const picked = new Set([...box.querySelectorAll("input[data-role]:checked")].map((input) => input.dataset.role));
+  const picks = roles.map((role) =>
+    `<label class="access-pick"><input type="checkbox" data-role="${escapeHtml(role)}"${picked.has(role) ? " checked" : ""}${all ? " disabled" : ""}> <span class="mono">${escapeHtml(role)}</span></label>`).join("");
+  const none = view.policy
+    ? (roles.length ? "" : '<span class="message-muted">The user holds no roles to limit a token to.</span>')
+    : '<span class="message-muted">No policy is set, so there are no roles to limit a token to.</span>';
+  box.innerHTML = `<label class="access-pick"><input type="checkbox" id="tok-all"${all ? " checked" : ""}> All roles of the user</label>${picks}${none}`;
+  $("tok-all").addEventListener("change", renderTokenRoles);
+}
+
+function renderTokens(tokens) {
+  $("tok-empty").hidden = tokens.length > 0;
+  $("tok-rows").innerHTML = tokens.map((token) => {
+    const roles = token.roles === null
+      ? '<span class="message-muted">all roles</span>'
+      : token.roles.length ? chips(token.roles, "chip-plain") : '<span class="chip-bad">no roles</span>';
+    const days = Math.ceil((token.expires_ms - Date.now()) / 86400000);
+    const expires = token.expired
+      ? '<span class="chip-bad">expired</span>'
+      : `${escapeHtml(fmtAt(token.expires_ms))}${days <= 14 ? ` <span class="chip-warn">${days <= 1 ? "within a day" : `in ${days} days`}</span>` : ""}`;
+    return `<tr>
+      <td class="mono">${escapeHtml(token.id)}</td>
+      <td>${token.label ? escapeHtml(token.label) : '<span class="message-muted">-</span>'}</td>
+      <td>${roles}</td>
+      <td title="By ${escapeHtml(token.created_by || "unknown")}">${escapeHtml(fmtAt(token.created_ms))}</td>
+      <td>${expires}</td>
+      <td>${token.last_used_ms ? escapeHtml(fmtAt(token.last_used_ms)) : '<span class="message-muted">never</span>'}</td>
+      <td class="text-right access-row-actions">
+        <button class="btn btn-sm btn-warning tok-revoke" data-id="${escapeHtml(token.id)}" data-label="${escapeHtml(token.label)}" type="button">${token.expired ? "Remove" : "Revoke"}</button>
+      </td>
+    </tr>`;
+  }).join("");
+  document.querySelectorAll(".tok-revoke").forEach((btn) => {
+    btn.addEventListener("click", () => revokeToken(btn.dataset.id, btn.dataset.label));
+  });
+}
+
+function hideTokenReveal() {
+  $("tok-reveal").hidden = true;
+  $("tok-reveal-text").textContent = "";
+}
+
+async function showTokens(announce) {
+  if (!pageActive()) return;
+  const user = $("tok-user").value.trim();
+  const note = $("tok-note");
+  if (!user) {
+    if (announce) note.textContent = "Enter a user.";
+    return;
+  }
+  const seq = ++tokSeq;
+  const result = await send("GET", `/admin/api/users/${encodeURIComponent(user)}/tokens`);
+  if (!pageActive() || seq !== tokSeq) return;
+  if (!result.ok) {
+    if (!announce) return;
+    $("tok-panel").hidden = true;
+    tokUser = "";
+    note.replaceChildren();
+    if (result.status === 404) {
+      note.append(`The broker has no user named ${user}. `);
+      note.append(button(`Create ${user} as a service user`, "btn btn-sm", () => createServiceUser(user),
+        "A service user has no password and logs in with tokens."));
+    } else {
+      note.textContent = failureText(result, "Lookup");
+    }
+    return;
+  }
+  if (tokUser !== user) {
+    hideTokenReveal();
+    show("tok-message", "");
+  }
+  tokUser = user;
+  note.textContent = "";
+  $("tok-panel").hidden = false;
+  renderTokenRoles();
+  renderTokens(result.data);
+  if (announce) $("tok-panel").scrollIntoView({ block: "nearest" });
+}
+
+async function createServiceUser(user) {
+  if (!pageActive()) return;
+  const result = await send("POST", "/admin/api/users", { username: user, service: true });
+  if (!pageActive()) return;
+  if (!result.ok) {
+    $("tok-note").textContent = failureText(result, "Create");
+    return;
+  }
+  toast(`Created service user ${user}`);
+  await refresh();
+  showTokens(true);
+}
+
+async function createToken() {
+  if (!pageActive() || !tokUser) return;
+  const all = $("tok-all").checked;
+  const roles = [...document.querySelectorAll("#tok-roles input[data-role]:checked")].map((input) => input.dataset.role);
+  if (!all && !roles.length && !confirm("Create a token with no roles? Under a policy it is refused everything.")) return;
+  const body = { label: $("tok-label").value.trim(), expires_in_secs: Number($("tok-expires").value) };
+  if (!all) body.roles = roles;
+  const user = tokUser;
+  const result = await send("POST", `/admin/api/users/${encodeURIComponent(user)}/tokens`, body);
+  if (!pageActive()) return;
+  if (!result.ok) {
+    show("tok-message", failureText(result, "Create"), "bad");
+    return;
+  }
+  show("tok-message", `Created token ${result.data.id}.`, "ok");
+  $("tok-label").value = "";
+  $("tok-reveal-user").textContent = user;
+  $("tok-reveal-text").textContent = result.data.token;
+  $("tok-reveal").hidden = false;
+  $("tok-reveal").scrollIntoView({ block: "nearest" });
+  showTokens(false);
+  refresh();
+}
+
+async function revokeToken(id, label) {
+  if (!pageActive() || !tokUser) return;
+  const named = label ? ` (${label})` : "";
+  if (!confirm(`Revoke token ${id}${named} of ${tokUser}? Connections that use it lose access at once.`)) return;
+  const result = await send("DELETE", `/admin/api/users/${encodeURIComponent(tokUser)}/tokens/${encodeURIComponent(id)}`);
+  if (!pageActive()) return;
+  show("tok-message", result.ok ? `Revoked token ${id}.` : failureText(result, "Revoke"), result.ok ? "ok" : "bad");
+  showTokens(false);
+  refresh();
+}
+
+$("tok-show").addEventListener("click", () => showTokens(true));
+$("tok-create").addEventListener("click", createToken);
+$("tok-reveal-done").addEventListener("click", hideTokenReveal);
+$("tok-copy").addEventListener("click", async () => {
+  const text = $("tok-reveal-text").textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("Token copied");
+  } catch {
+    // Clipboard access can be refused, for instance on a plain http page
+    // that is not localhost. Selecting the text leaves a manual copy.
+    const range = document.createRange();
+    range.selectNodeContents($("tok-reveal-text"));
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    toast("Press Ctrl+C to copy");
+  }
+});
+
 $("eff-run").addEventListener("click", () => showEffective(true));
 $("eff-source").addEventListener("change", () => { if (effShown) showEffective(true); });
 attachPicker($("eff-user"), userChoices, () => showEffective(true));
@@ -1357,6 +1615,10 @@ attachPicker($("eff-user"), userChoices, () => showEffective(true));
 // already marked as handled here.
 $("eff-user").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.defaultPrevented) showEffective(true);
+});
+attachPicker($("tok-user"), userChoices, () => showTokens(true));
+$("tok-user").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.defaultPrevented) showTokens(true);
 });
 attachPicker($("check-user"), userChoices, () => {});
 attachPicker($("access-user-name"), userChoices, (name) => loadUser(name));

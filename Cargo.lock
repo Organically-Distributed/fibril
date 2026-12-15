@@ -1402,6 +1402,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "stroma-common",
  "stroma-core",
  "thiserror 2.0.18",

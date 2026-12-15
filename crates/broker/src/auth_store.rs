@@ -9,14 +9,16 @@
 //! this store - nodes authenticate with the cluster secret, users are data
 //! that replicates after membership trust exists.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
 use argon2::Argon2;
 use argon2::password_hash::{
-    PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng,
+    PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
+    rand_core::{OsRng, RngCore},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use stroma_core::{GlobalKey, GlobalStore, PutOutcome, StromaError};
 use tokio::sync::watch;
 
@@ -43,14 +45,232 @@ pub enum UserStoreError {
     UnknownUser(String),
     #[error("invalid username: {0}")]
     InvalidUsername(String),
+    #[error("user `{0}` already exists")]
+    UserExists(String),
+    #[error("user `{user}` has no token `{id}`")]
+    UnknownToken { user: String, id: String },
+    #[error(
+        "user `{0}` already has {MAX_TOKENS_PER_USER} tokens, revoke one before creating another"
+    )]
+    TooManyTokens(String),
 }
+
+/// What every token starts with. It tells a token from a password at login,
+/// and makes a leaked one recognizable to secret scanners.
+pub const TOKEN_PREFIX: &str = "fbt_";
+/// Tokens one user can hold. The user document is replicated whole, so its
+/// size is kept bounded.
+pub const MAX_TOKENS_PER_USER: usize = 32;
+/// Marks a principal as a token login, see [`token_principal`].
+const TOKEN_PRINCIPAL_MARK: &str = " token:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRecord {
-    /// Argon2 hash in PHC string format. Never a plaintext password.
+    /// Argon2 hash in PHC string format. Never a plaintext password. Empty
+    /// for a service user, which has no password and logs in with tokens or
+    /// a client certificate only.
     pub password_hash: String,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// Service tokens by id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tokens: BTreeMap<String, TokenRecord>,
+}
+
+/// One service token as stored. The token text itself is never kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenRecord {
+    /// SHA-256 of the secret part, in hex. The secret is 32 random bytes,
+    /// so there is nothing for a slow password hash to protect against
+    /// guessing, and a fast hash keeps logins cheap.
+    pub secret_hash: String,
+    #[serde(default)]
+    pub label: String,
+    /// The roles the token is limited to. `None` carries every role of its
+    /// user. A role the user no longer holds gives the token nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles: Option<Vec<String>>,
+    pub created_ms: u64,
+    /// Who created the token, as the admin API names its callers.
+    #[serde(default)]
+    pub created_by: String,
+    pub expires_ms: u64,
+}
+
+/// A freshly made token. `text` is what the service presents as its
+/// password, and this is the only time it exists outside the service.
+pub struct NewToken {
+    pub id: String,
+    pub text: String,
+    pub record: TokenRecord,
+}
+
+impl TokenRecord {
+    /// Make a token. The id is public and names the token in listings, in
+    /// the audit and when revoking. The secret is the proof.
+    pub fn mint(
+        label: &str,
+        roles: Option<Vec<String>>,
+        created_by: &str,
+        expires_ms: u64,
+    ) -> NewToken {
+        let mut id = [0u8; 6];
+        let mut secret = [0u8; 32];
+        OsRng.fill_bytes(&mut id);
+        OsRng.fill_bytes(&mut secret);
+        let id = hex(&id);
+        let secret = hex(&secret);
+        NewToken {
+            text: format!("{TOKEN_PREFIX}{id}_{secret}"),
+            record: TokenRecord {
+                secret_hash: hash_token_secret(&secret),
+                label: label.to_string(),
+                roles,
+                created_ms: unix_millis(),
+                created_by: created_by.to_string(),
+                expires_ms,
+            },
+            id,
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+fn hash_token_secret(secret: &str) -> String {
+    hex(&Sha256::digest(secret.as_bytes()))
+}
+
+/// The id and secret of a token text, or `None` when it is not shaped like
+/// a token.
+fn parse_token(text: &str) -> Option<(&str, &str)> {
+    let (id, secret) = text.strip_prefix(TOKEN_PREFIX)?.split_once('_')?;
+    (!id.is_empty() && !secret.is_empty()).then_some((id, secret))
+}
+
+/// The principal of a connection that logged in with a token: the user and
+/// the token id in one string.
+///
+/// The id travels inside the principal because the principal is what every
+/// access check, the audit and a forwarded session already carry. A check
+/// can then apply the token's role limit and notice a revoked token wherever
+/// it runs, including on another broker of the cluster, with no extra state
+/// to keep in step. Usernames cannot contain whitespace, so the form is
+/// never mistaken for a user.
+pub fn token_principal(user: &str, token_id: &str) -> String {
+    format!("{user}{TOKEN_PRINCIPAL_MARK}{token_id}")
+}
+
+/// The user of a principal, and the token id when it is a token login.
+pub fn split_principal(principal: &str) -> (&str, Option<&str>) {
+    match principal.split_once(TOKEN_PRINCIPAL_MARK) {
+        Some((user, token_id)) => (user, Some(token_id)),
+        None => (principal, None),
+    }
+}
+
+/// Whether a principal is a token login. Cheap enough for the publish path.
+pub fn is_token_principal(principal: &str) -> bool {
+    principal.contains(TOKEN_PRINCIPAL_MARK)
+}
+
+/// Where a token stands right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenStanding {
+    Active {
+        roles: Option<Vec<String>>,
+        expires_ms: u64,
+    },
+    Expired,
+    /// Revoked, or its user was removed.
+    Gone,
+}
+
+/// Why a token was not accepted at login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenRefusal {
+    /// Not a token of this user. Also the answer for a wrong secret, so a
+    /// caller cannot learn which ids exist.
+    Invalid,
+    Expired,
+}
+
+/// Listing entry for a token: everything but the hash.
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenInfo {
+    pub id: String,
+    pub label: String,
+    pub roles: Option<Vec<String>>,
+    pub created_ms: u64,
+    pub created_by: String,
+    pub expires_ms: u64,
+    pub expired: bool,
+    /// The last login with the token on the node that answers, since that
+    /// node started. `None` when there was none.
+    pub last_used_ms: Option<u64>,
+}
+
+impl UserDocument {
+    /// Add a user with no password. Such a user logs in with tokens or a
+    /// client certificate.
+    pub fn add_service_user(&mut self, username: &str) -> Result<(), UserStoreError> {
+        let username = validate_username(username)?;
+        if self.users.contains_key(&username) {
+            return Err(UserStoreError::UserExists(username));
+        }
+        let now = unix_millis();
+        self.users.insert(
+            username,
+            UserRecord {
+                password_hash: String::new(),
+                created_ms: now,
+                updated_ms: now,
+                tokens: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn add_token(
+        &mut self,
+        username: &str,
+        id: &str,
+        record: TokenRecord,
+    ) -> Result<(), UserStoreError> {
+        let user = self
+            .users
+            .get_mut(username)
+            .ok_or_else(|| UserStoreError::UnknownUser(username.to_string()))?;
+        // Expired tokens are dropped here, so they do not count against the
+        // limit and the document does not collect them forever.
+        let now = unix_millis();
+        user.tokens.retain(|_, token| token.expires_ms > now);
+        if user.tokens.len() >= MAX_TOKENS_PER_USER {
+            return Err(UserStoreError::TooManyTokens(username.to_string()));
+        }
+        user.tokens.insert(id.to_string(), record);
+        Ok(())
+    }
+
+    pub fn revoke_token(&mut self, username: &str, id: &str) -> Result<(), UserStoreError> {
+        let user = self
+            .users
+            .get_mut(username)
+            .ok_or_else(|| UserStoreError::UnknownUser(username.to_string()))?;
+        match user.tokens.remove(id) {
+            Some(_) => Ok(()),
+            None => Err(UserStoreError::UnknownToken {
+                user: username.to_string(),
+                id: id.to_string(),
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -65,6 +285,9 @@ pub struct UserInfo {
     pub username: String,
     pub created_ms: u64,
     pub updated_ms: u64,
+    pub has_password: bool,
+    /// Tokens that have not expired.
+    pub tokens: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +300,10 @@ pub struct UserSnapshot {
 pub struct UserStoreManager {
     store: Arc<GlobalStore>,
     current: watch::Sender<UserSnapshot>,
+    /// Last login per user and token id. Kept in memory on each node: a
+    /// write to the replicated document on every login would turn a
+    /// reconnect storm into a write storm.
+    token_last_used: Mutex<HashMap<(String, String), u64>>,
 }
 
 impl UserStoreManager {
@@ -109,6 +336,7 @@ impl UserStoreManager {
                         password_hash: hash_password(password)?,
                         created_ms: now,
                         updated_ms: now,
+                        tokens: BTreeMap::new(),
                     },
                 );
             }
@@ -132,11 +360,116 @@ impl UserStoreManager {
             },
         };
         let (current, _) = watch::channel(snapshot);
-        Ok(Self { store, current })
+        Ok(Self {
+            store,
+            current,
+            token_last_used: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn snapshot(&self) -> UserSnapshot {
         self.current.borrow().clone()
+    }
+
+    /// The version of the user document, without cloning it.
+    pub fn version(&self) -> u64 {
+        self.current.borrow().version
+    }
+
+    /// Check a token presented as the password of `username`. Returns the
+    /// token id.
+    pub fn verify_token(&self, username: &str, text: &str) -> Result<String, TokenRefusal> {
+        let (id, secret) = parse_token(text).ok_or(TokenRefusal::Invalid)?;
+        let presented = hash_token_secret(secret);
+        let (stored, expires_ms) = {
+            let current = self.current.borrow();
+            let token = current
+                .document
+                .users
+                .get(username)
+                .and_then(|user| user.tokens.get(id))
+                .ok_or(TokenRefusal::Invalid)?;
+            (token.secret_hash.clone(), token.expires_ms)
+        };
+        if !constant_time_eq(presented.as_bytes(), stored.as_bytes()) {
+            return Err(TokenRefusal::Invalid);
+        }
+        let now = unix_millis();
+        if expires_ms <= now {
+            return Err(TokenRefusal::Expired);
+        }
+        if let Ok(mut used) = self.token_last_used.lock() {
+            used.insert((username.to_string(), id.to_string()), now);
+        }
+        Ok(id.to_string())
+    }
+
+    /// Where a token stands, for checks on a connection that logged in with
+    /// it earlier.
+    pub fn token_standing(&self, username: &str, id: &str) -> TokenStanding {
+        let current = self.current.borrow();
+        match current
+            .document
+            .users
+            .get(username)
+            .and_then(|user| user.tokens.get(id))
+        {
+            None => TokenStanding::Gone,
+            Some(token) if token.expires_ms <= unix_millis() => TokenStanding::Expired,
+            Some(token) => TokenStanding::Active {
+                roles: token.roles.clone(),
+                expires_ms: token.expires_ms,
+            },
+        }
+    }
+
+    /// The tokens of a user, newest first, or `None` for an unknown user.
+    pub fn list_tokens(&self, username: &str) -> Option<Vec<TokenInfo>> {
+        let now = unix_millis();
+        let used = self.token_last_used.lock().ok();
+        let current = self.current.borrow();
+        let user = current.document.users.get(username)?;
+        let mut tokens: Vec<TokenInfo> = user
+            .tokens
+            .iter()
+            .map(|(id, token)| TokenInfo {
+                id: id.clone(),
+                label: token.label.clone(),
+                roles: token.roles.clone(),
+                created_ms: token.created_ms,
+                created_by: token.created_by.clone(),
+                expires_ms: token.expires_ms,
+                expired: token.expires_ms <= now,
+                last_used_ms: used
+                    .as_ref()
+                    .and_then(|used| used.get(&(username.to_string(), id.clone())).copied()),
+            })
+            .collect();
+        tokens.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(a.id.cmp(&b.id)));
+        Some(tokens)
+    }
+
+    pub async fn add_service_user(&self, username: &str) -> Result<(), UserStoreError> {
+        let username = username.to_string();
+        self.mutate(move |document| document.add_service_user(&username))
+            .await
+    }
+
+    pub async fn add_token(
+        &self,
+        username: &str,
+        id: &str,
+        record: TokenRecord,
+    ) -> Result<(), UserStoreError> {
+        let (username, id) = (username.to_string(), id.to_string());
+        self.mutate(move |document| document.add_token(&username, &id, record.clone()))
+            .await
+    }
+
+    pub async fn revoke_token(&self, username: &str, id: &str) -> Result<(), UserStoreError> {
+        let (username, id) = (username.to_string(), id.to_string());
+        self.mutate(move |document| document.revoke_token(&username, &id))
+            .await
     }
 
     /// Verify credentials against the current document. Argon2 verification
@@ -147,6 +480,10 @@ impl UserStoreManager {
         let Some(record) = self.current.borrow().document.users.get(username).cloned() else {
             return false;
         };
+        // A service user has no password, and nothing typed matches that.
+        if record.password_hash.is_empty() {
+            return false;
+        }
         let password = password.to_string();
         tokio::task::spawn_blocking(move || {
             PasswordHash::new(&record.password_hash)
@@ -168,6 +505,7 @@ impl UserStoreManager {
     }
 
     pub fn list(&self) -> Vec<UserInfo> {
+        let now = unix_millis();
         self.current
             .borrow()
             .document
@@ -177,6 +515,12 @@ impl UserStoreManager {
                 username: username.clone(),
                 created_ms: record.created_ms,
                 updated_ms: record.updated_ms,
+                has_password: !record.password_hash.is_empty(),
+                tokens: record
+                    .tokens
+                    .values()
+                    .filter(|token| token.expires_ms > now)
+                    .count(),
             })
             .collect()
     }
@@ -198,6 +542,7 @@ impl UserStoreManager {
                     password_hash: password_hash.clone(),
                     created_ms: now,
                     updated_ms: now,
+                    tokens: BTreeMap::new(),
                 });
             Ok(())
         })
@@ -286,7 +631,7 @@ pub fn hash_password(password: &str) -> Result<String, UserStoreError> {
         .map_err(|err| UserStoreError::Hash(err.to_string()))
 }
 
-fn validate_username(username: &str) -> Result<String, UserStoreError> {
+pub fn validate_username(username: &str) -> Result<String, UserStoreError> {
     let trimmed = username.trim();
     if trimmed.is_empty() {
         return Err(UserStoreError::InvalidUsername(
@@ -400,6 +745,154 @@ mod tests {
         assert!(!listed.to_lowercase().contains("argon2"), "{listed}");
     }
 
+    #[tokio::test]
+    async fn a_token_logs_in_until_it_expires_or_is_revoked() {
+        let (store, _dir) = open_store("auth-token").await;
+        let manager = UserStoreManager::load_from_store(store.clone(), &[])
+            .await
+            .expect("load");
+        manager.add_service_user("billing").await.expect("create");
+        assert!(matches!(
+            manager.add_service_user("billing").await,
+            Err(UserStoreError::UserExists(_))
+        ));
+        // No password means no password login, whatever is typed.
+        assert!(!manager.verify("billing", "").await);
+        assert!(!manager.verify("billing", "anything").await);
+
+        let far = unix_millis() + 60_000;
+        let minted = TokenRecord::mint("ci", Some(vec!["reader".to_string()]), "operator", far);
+        assert!(minted.text.starts_with(TOKEN_PREFIX));
+        manager
+            .add_token("billing", &minted.id, minted.record.clone())
+            .await
+            .expect("add token");
+
+        assert_eq!(
+            manager.verify_token("billing", &minted.text),
+            Ok(minted.id.clone())
+        );
+        // The token belongs to one user, and a changed secret is refused
+        // like an unknown id.
+        assert_eq!(
+            manager.verify_token("other", &minted.text),
+            Err(TokenRefusal::Invalid)
+        );
+        assert_eq!(
+            manager.verify_token("billing", &format!("{}0", minted.text)),
+            Err(TokenRefusal::Invalid)
+        );
+        assert_eq!(
+            manager.verify_token("billing", "fbt_nope"),
+            Err(TokenRefusal::Invalid)
+        );
+        assert_eq!(
+            manager.token_standing("billing", &minted.id),
+            TokenStanding::Active {
+                roles: Some(vec!["reader".to_string()]),
+                expires_ms: far
+            }
+        );
+
+        // The listing shows the use and never the hash or the text.
+        let listed = manager.list_tokens("billing").expect("known user");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].last_used_ms.is_some());
+        let json = serde_json::to_string(&listed).expect("encode");
+        assert!(!json.contains(&minted.record.secret_hash), "{json}");
+        assert!(!json.contains("hash"), "{json}");
+        assert!(manager.list_tokens("ghost").is_none());
+        assert_eq!(manager.list()[0].tokens, 1);
+        assert!(!manager.list()[0].has_password);
+
+        // Tokens survive a reload and a password being set.
+        manager
+            .upsert_user("billing", "pw")
+            .await
+            .expect("password");
+        let reloaded = UserStoreManager::load_from_store(store, &[])
+            .await
+            .expect("reload");
+        assert!(reloaded.verify_token("billing", &minted.text).is_ok());
+
+        let stale = TokenRecord::mint("old", None, "operator", unix_millis().saturating_sub(1));
+        manager
+            .add_token("billing", &stale.id, stale.record)
+            .await
+            .expect("add expired token");
+        assert_eq!(
+            manager.verify_token("billing", &stale.text),
+            Err(TokenRefusal::Expired)
+        );
+        assert_eq!(
+            manager.token_standing("billing", &stale.id),
+            TokenStanding::Expired
+        );
+
+        manager
+            .revoke_token("billing", &minted.id)
+            .await
+            .expect("revoke");
+        assert_eq!(
+            manager.verify_token("billing", &minted.text),
+            Err(TokenRefusal::Invalid)
+        );
+        assert_eq!(
+            manager.token_standing("billing", &minted.id),
+            TokenStanding::Gone
+        );
+        assert!(matches!(
+            manager.revoke_token("billing", &minted.id).await,
+            Err(UserStoreError::UnknownToken { .. })
+        ));
+    }
+
+    #[test]
+    fn the_token_limit_does_not_count_expired_tokens() {
+        let mut document = UserDocument::default();
+        document.add_service_user("svc").expect("create");
+        let now = unix_millis();
+        let expired = TokenRecord::mint("", None, "operator", now.saturating_sub(1));
+        document
+            .add_token("svc", &expired.id, expired.record)
+            .expect("add expired");
+        for _ in 0..MAX_TOKENS_PER_USER {
+            let token = TokenRecord::mint("", None, "operator", now + 60_000);
+            document
+                .add_token("svc", &token.id, token.record)
+                .expect("under the limit");
+        }
+        assert_eq!(document.users["svc"].tokens.len(), MAX_TOKENS_PER_USER);
+        let one_more = TokenRecord::mint("", None, "operator", now + 60_000);
+        assert!(matches!(
+            document.add_token("svc", &one_more.id, one_more.record),
+            Err(UserStoreError::TooManyTokens(_))
+        ));
+    }
+
+    #[test]
+    fn a_stored_user_without_tokens_still_decodes() {
+        let document = decode_document(
+            br#"{"users":{"ops":{"password_hash":"x","created_ms":1,"updated_ms":2}}}"#,
+        )
+        .expect("decode");
+        assert!(document.users["ops"].tokens.is_empty());
+        // And encodes back without the field, so older nodes read it.
+        let encoded = String::from_utf8(encode_document(&document).expect("encode")).expect("utf8");
+        assert!(!encoded.contains("tokens"), "{encoded}");
+    }
+
+    #[test]
+    fn a_token_principal_splits_back_into_user_and_token() {
+        let principal = token_principal("billing", "ab12");
+        assert!(is_token_principal(&principal));
+        assert_eq!(split_principal(&principal), ("billing", Some("ab12")));
+        assert!(!is_token_principal("billing"));
+        assert_eq!(split_principal("billing"), ("billing", None));
+        // The form can never be a username.
+        assert!(validate_username(&principal).is_err());
+    }
+
     #[test]
     fn usernames_are_validated() {
         assert!(validate_username("worker").is_ok());
@@ -452,7 +945,7 @@ impl fibril_util::AuthHandler for StoreAuthHandler {
     async fn verify(&self, username: &str, password: &str) -> bool {
         matches!(
             self.decide(username, password, None).await,
-            fibril_util::AuthDecision::Allow
+            fibril_util::AuthDecision::Allow | fibril_util::AuthDecision::AllowAs { .. }
         )
     }
 
@@ -481,6 +974,23 @@ impl fibril_util::AuthHandler for StoreAuthHandler {
                      or <data_dir>/node/cluster.secret)",
                 ),
             };
+        }
+
+        // A token is presented as the password. One that does not verify
+        // falls through to the password check, so a password that happens
+        // to start like a token still works.
+        if password.starts_with(TOKEN_PREFIX) {
+            match self.users.verify_token(username, password) {
+                Ok(token_id) => {
+                    return AuthDecision::AllowAs {
+                        principal: token_principal(username, &token_id),
+                    };
+                }
+                Err(TokenRefusal::Expired) => {
+                    return deny("this token has expired, create a new one for the service");
+                }
+                Err(TokenRefusal::Invalid) => {}
+            }
         }
 
         if self.users.snapshot().document.users.contains_key(username) {
@@ -633,6 +1143,55 @@ mod handler_tests {
             panic!("node principal without a secret must be denied");
         };
         assert!(message.contains("fibrilctl secret generate"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_token_is_accepted_as_the_password_and_names_itself_in_the_principal() {
+        let (auth, _dir) = handler("decide-token", None).await;
+        auth.users
+            .add_service_user("billing")
+            .await
+            .expect("create");
+        let minted = TokenRecord::mint("ci", None, "operator", unix_millis() + 60_000);
+        auth.users
+            .add_token("billing", &minted.id, minted.record)
+            .await
+            .expect("add token");
+
+        let AuthDecision::AllowAs { principal } =
+            auth.decide("billing", &minted.text, REMOTE).await
+        else {
+            panic!("a valid token must log in");
+        };
+        assert_eq!(
+            split_principal(&principal),
+            ("billing", Some(minted.id.as_str()))
+        );
+        assert!(auth.verify("billing", &minted.text).await);
+        assert!(!allowed(
+            &auth.decide("billing", "fbt_guess_guess", REMOTE).await
+        ));
+        assert!(!allowed(&auth.decide("billing", "", REMOTE).await));
+
+        let stale = TokenRecord::mint("old", None, "operator", unix_millis().saturating_sub(1));
+        auth.users
+            .add_token("billing", &stale.id, stale.record)
+            .await
+            .expect("add expired");
+        let AuthDecision::Deny { message } = auth.decide("billing", &stale.text, REMOTE).await
+        else {
+            panic!("an expired token must be denied");
+        };
+        assert!(message.contains("expired"), "{message}");
+
+        // A password that starts like a token is still a password.
+        auth.users
+            .upsert_user("odd", "fbt_is_my_password")
+            .await
+            .expect("create");
+        assert!(allowed(
+            &auth.decide("odd", "fbt_is_my_password", REMOTE).await
+        ));
     }
 
     #[test]

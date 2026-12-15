@@ -724,7 +724,7 @@ fn history_table(history: &History) -> String {
 
 /// `2026-12-15 09:30:00` from milliseconds since the epoch. Written out by
 /// hand to keep a date library out of the CLI for one column.
-fn utc(at_ms: u64) -> String {
+pub(crate) fn utc(at_ms: u64) -> String {
     let secs = at_ms / 1000;
     let (days, rest) = (secs / 86_400, secs % 86_400);
     // Civil date from a day count, after Howard Hinnant's algorithm.

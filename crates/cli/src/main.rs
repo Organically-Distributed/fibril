@@ -10,6 +10,7 @@ use fibril_config::{NodeLayout, ServerConfig, node_layout, node_layout::LayoutOu
 use serde::{Deserialize, Serialize};
 
 mod access;
+mod tokens;
 
 #[derive(Debug, Parser)]
 #[command(name = "fibrilctl", about = "Operate a Fibril broker")]
@@ -96,7 +97,9 @@ struct NodeInitArgs {
 
 #[derive(Debug, Subcommand)]
 enum UserCommand {
-    /// Create a user or replace an existing user's password.
+    /// Create a user or replace an existing user's password. With
+    /// `--service`, create a user that has no password and logs in with
+    /// tokens.
     Add(UserAddArgs),
     /// Change a user's password (same operation as add, named for scripts).
     Passwd(UserAddArgs),
@@ -104,6 +107,11 @@ enum UserCommand {
     Remove(UserRemoveArgs),
     /// List users (names and timestamps, never hashes).
     List,
+    /// Manage a user's service tokens.
+    Token {
+        #[command(subcommand)]
+        command: tokens::TokenCommand,
+    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -112,8 +120,13 @@ struct UserAddArgs {
     user: String,
 
     /// Password for the user.
-    #[arg(long)]
-    user_password: String,
+    #[arg(long, required_unless_present = "service")]
+    user_password: Option<String>,
+
+    /// Create a service user: no password, it logs in with tokens made by
+    /// `fibrilctl user token create`.
+    #[arg(long, conflicts_with = "user_password")]
+    service: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -537,8 +550,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             };
             match command {
                 UserCommand::Add(args) | UserCommand::Passwd(args) => {
-                    print_json(admin.upsert_user(&args.user, &args.user_password).await?)?
+                    print_json(admin.upsert_user(&args.user, args.user_password).await?)?
                 }
+                UserCommand::Token { command } => tokens::run(&admin, command).await?,
                 UserCommand::Remove(args) => print_json(admin.remove_user(&args.user).await?)?,
                 UserCommand::List => print_json(admin.list_users().await?)?,
             }
@@ -1055,16 +1069,17 @@ impl AdminClient {
         self.get_json("/admin/api/users", &[]).await
     }
 
+    /// Without a password the user is created as a service user.
     async fn upsert_user(
         &self,
         username: &str,
-        password: &str,
+        password: Option<String>,
     ) -> anyhow::Result<serde_json::Value> {
-        self.post_json(
-            "/admin/api/users",
-            &serde_json::json!({ "username": username, "password": password }),
-        )
-        .await
+        let body = match password {
+            Some(password) => serde_json::json!({ "username": username, "password": password }),
+            None => serde_json::json!({ "username": username, "service": true }),
+        };
+        self.post_json("/admin/api/users", &body).await
     }
 
     async fn remove_user(&self, username: &str) -> anyhow::Result<serde_json::Value> {

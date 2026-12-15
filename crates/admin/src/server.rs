@@ -233,6 +233,29 @@ pub struct AdminUserInfo {
     pub username: String,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// False for a service user, which logs in with tokens only.
+    pub has_password: bool,
+    /// Service tokens that have not expired.
+    pub tokens: usize,
+}
+
+/// What a new service token is created with.
+#[derive(Debug, Clone)]
+pub struct NewTokenSpec {
+    pub label: String,
+    /// Roles to limit the token to. `None` carries every role of the user.
+    pub roles: Option<Vec<String>>,
+    pub expires_ms: u64,
+    pub created_by: String,
+}
+
+/// A created token. `token` is the text the service logs in with, returned
+/// this once and never stored.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AdminNewToken {
+    pub token: String,
+    pub id: String,
+    pub expires_ms: u64,
 }
 
 /// Admin-side user management. The binary implements this over the broker
@@ -242,7 +265,20 @@ pub trait UserAdmin: Send + Sync + 'static {
     async fn list_users(&self) -> Result<Vec<AdminUserInfo>, String>;
     async fn upsert_user(&self, username: &str, password: &str) -> Result<(), String>;
     async fn remove_user(&self, username: &str) -> Result<(), String>;
+    /// Create a user with no password, for a service that logs in with
+    /// tokens.
+    async fn add_service_user(&self, username: &str) -> Result<(), String>;
+    async fn list_tokens(&self, username: &str) -> Result<Vec<AdminTokenInfo>, String>;
+    async fn create_token(
+        &self,
+        username: &str,
+        spec: NewTokenSpec,
+    ) -> Result<AdminNewToken, String>;
+    async fn revoke_token(&self, username: &str, id: &str) -> Result<(), String>;
 }
+
+/// One service token for admin listing, never its hash.
+pub use fibril_broker::auth_store::TokenInfo as AdminTokenInfo;
 
 /// The access policy as the admin API returns it.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -982,6 +1018,14 @@ impl AdminServer {
             .route(
                 "/admin/api/users/{username}",
                 axum::routing::delete(routes::remove_user),
+            )
+            .route(
+                "/admin/api/users/{username}/tokens",
+                get(routes::list_tokens).post(routes::create_token),
+            )
+            .route(
+                "/admin/api/users/{username}/tokens/{id}",
+                axum::routing::delete(routes::revoke_token),
             )
             .route(
                 "/admin/api/access",

@@ -172,6 +172,18 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   set` and `role remove`, `assign` and `unassign`, `off --yes`, and `check`,
   which exits 0 when the user is allowed and 1 when refused.
 
+- Service tokens. A service logs in as a user with a token in place of a
+  password, so no client changes. A token can be limited to some of the
+  user's roles and never gives more than the user has, it expires (90 days
+  by default, two years at most), and revoking it cuts off the connections
+  that use it and closes their subscriptions. Tokens are shown once and
+  stored as a hash in the user document, so they replicate with the users.
+  A service user has no password at all. `fibrilctl user add NAME --service`
+  and `fibrilctl user token create/list/revoke`, a Service tokens panel on
+  the dashboard's Access page, and `/admin/api/users/{user}/tokens`. Token
+  changes and refusals appear in the audit, the latter under the user and
+  the token id. Tokens are not accepted by the admin API.
+
 - Audit of who did what. Entries in the activity feed now carry the actor
   and an outcome. Every admin API route that changes something records its
   caller: access policy, users, queues and streams, repartitioning, dead

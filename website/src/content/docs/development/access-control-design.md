@@ -20,6 +20,8 @@ The effective access view lists what one user may do: administration
 actions, data actions by resource pattern with deny rules applied, and the
 exact answer for named queues, through `fibrilctl access user`, the admin
 API and the dashboard.
+Service tokens exist for client connections: created, listed and revoked
+through the admin API, `fibrilctl user token` and the dashboard.
 The other admin routes are not checked action by action yet.
 [Access control](/deployment/access-control/) is the operator guide, with
 examples. The policy is a cluster document. The `seed` and `file` sources
@@ -305,8 +307,8 @@ MCP server.
   pipeline is what keeps the audit free of configuration and of storage of
   its own, at the cost of the API only reaching back to the last restart.
   The per-connection refusal set is cleared when the policy or the user
-  changes, since a refusal under a new policy is news again. Token changes
-  wait for service tokens, and entries are not yet gathered across nodes.
+  changes, since a refusal under a new policy is news again. Entries are not
+  yet gathered across nodes.
 - **Check a policy file.** `fibrilctl access apply policy.toml --dry-run`
   sends the file to the broker's own validation and prints every problem,
   so typos fail before they reach a cluster. `fibrilctl access export`
@@ -327,6 +329,37 @@ passwords or certificates.
   the old one, all admin API operations.
 - On the wire a token authenticates like a password, so every client gets it
   without a protocol change.
+
+As built:
+
+- A token is `fbt_<id>_<secret>`. The id is public and names the token in
+  listings, in the audit and when revoking. The secret is 32 random bytes,
+  stored as a SHA-256 hash. A slow password hash would add nothing against
+  guessing a random secret, and a fast one keeps logins cheap.
+- A token login is known by a principal that carries the user and the token
+  id together. The principal is what access checks, the audit and a
+  forwarded session already pass along, so the role limit and a revocation
+  apply wherever the check runs, including on the owner of a forwarded
+  request, with no extra state to keep in step between nodes. Usernames
+  cannot contain whitespace, which the combined form uses as its separator.
+- Each check on a token connection looks the token up in the user document:
+  a missing token is revoked, an expired one is refused, and the rest are
+  checked against the policy with only the token's roles counted. The
+  roles are intersected with the user's at check time, so a token follows
+  its user's roles down and never up.
+- The user document version is part of what cached decisions depend on, so
+  revoking a token drops them on every connection and closes subscriptions
+  the token had. Expiry changes no document, so a connection keeps the
+  expiry time of its own token and drops its cache when it passes.
+- Tokens are checked with no policy in effect too, since a token can be
+  revoked or expire on its own.
+- The last-used time is kept in memory on each node. Writing it to the
+  replicated document would turn every login into a cluster write.
+- A service user is a user record with an empty password hash, which no
+  password matches.
+- Not built: tokens are not accepted by the admin API, which would need
+  every admin check to count only the token's roles. Last-used times are
+  not gathered across nodes.
 
 ## Storage
 
@@ -378,7 +411,7 @@ action, so admitting users never gives one of them more than their roles.
    implemented, see the operator guide).
 7. The audit of allowed destructive and administrative actions
    (implemented for the admin API and for refusals on client connections).
-8. Service tokens.
+8. Service tokens (implemented for client connections).
 
 ## Test plan
 

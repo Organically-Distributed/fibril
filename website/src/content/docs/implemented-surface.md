@@ -678,6 +678,7 @@ See also: [configuration](/configuration/) for the `auth` section.
 | Loopback-only default credentials | Implemented | `fibril`/`fibril` works from loopback only, remote rejections carry the create-a-user guide. A real `fibril` user replaces the pair |
 | Cluster secret (node principal) | Implemented | Replication authenticates as `@node` with the shared secret (`fibrilctl secret generate`), required in ganglion mode. Usernames starting with `@` are reserved |
 | User management (fibrilctl + dashboard) | Implemented | `fibrilctl user add/passwd/remove/list` and the dashboard settings Users section, over `/admin/api/users` |
+| Service tokens | Implemented for client connections | A token logs a service in as its user in place of a password, optionally limited to some of the user's roles, with an expiry and immediate revocation that closes the subscriptions using it. Stored as a hash in the user document. `fibrilctl user add --service`, `fibrilctl user token create/list/revoke`, the dashboard Access page, and `/admin/api/users/{user}/tokens`. Not accepted by the admin API |
 | Cluster replication of user changes | Implemented | Live edits CAS into the `fibril/auth_users` cluster document and other nodes adopt it, parallel to the runtime-settings document |
 | Authorization (per-topic permissions) | Planned | Separate later arc |
 

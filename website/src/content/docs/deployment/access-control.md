@@ -18,6 +18,7 @@ reasoning and the parts still to come.
 | Requests forwarded through a public broker | Checked as the client's user, by the public broker and again by the owner |
 | `view`, `read`, `delete`, `purge`, `replay` and the administration actions | Accepted in a policy, not enforced yet |
 | Changing the policy through the admin API | Enforced: `access.edit`, including delegated administration |
+| Service tokens on client connections | Enforced: the token's roles, its expiry and revocation |
 | The rest of the admin API and the dashboard | Open to the configured admin login and to users who hold every action. Other users are refused |
 
 Two more limits apply for now. A publish or subscribe that creates a queue on
@@ -281,7 +282,7 @@ A write is refused, and nothing changes, when:
 | Reply | Meaning |
 | --- | --- |
 | 400 `invalid_access_policy` | The policy has mistakes. `problems` lists every one with its role and rule number |
-| 400 `access_policy_lockout` | No existing user would hold `access.edit`, so nobody could change the policy again |
+| 400 `access_policy_lockout` | No existing user with a password would hold `access.edit`, so nobody could change the policy again |
 | 409, with the current policy | `expected_version` is stale. Re-read, reapply the change and retry |
 
 A refused policy names each mistake:
@@ -407,6 +408,10 @@ fibrilctl access rollback 7
 
 # Who did what on this node, including refused requests.
 fibrilctl admin audit --refused
+
+# A service user and a token for it.
+fibrilctl user add billing-svc --service
+fibrilctl user token create billing-svc --label "invoice writer" --role producer
 ```
 
 An exported TOML file reads like this:
@@ -465,6 +470,10 @@ while denying it for `payments.secret.**`.
   for the first policy, and for turning access control off. Saving it is a
   whole-document write: it is refused if the policy changed since the text
   was loaded.
+
+**Service tokens** lists a user's tokens and creates and revokes them, see
+[Service tokens](#service-tokens). The **Tokens** button on a user's row
+opens it for that user.
 
 The page also points out users the broker knows that have no role, and names
 in the policy that match no user. Those hints need the user list, which is
@@ -577,7 +586,8 @@ The broker keeps a record of who did what, with no configuration:
 
 - **Changes through the admin API**, each under the user who made it, or
   `operator` for the configured admin login: policy, role and assignment
-  changes, users created or removed, queues and streams declared, deleted or
+  changes, users created or removed, service tokens created or revoked,
+  queues and streams declared, deleted or
   repartitioned, dead letters replayed, settings and dead-letter targets
   changed, drains, voting member changes, recovery overrides and certificate
   reloads.
@@ -620,6 +630,95 @@ A few things to know about it:
 - Data actions that were allowed are not recorded. A publish or a delivery
   per entry would bury everything else.
 
+### Service tokens
+
+A service should not share a person's password, and a password shared by
+several services cannot be taken from one of them. A service token is a
+credential made for one service:
+
+- It belongs to a user and logs in as that user, with the token in place of
+  the password. No client needs to change.
+- It can be limited to some of the user's roles. It never gives more than
+  the user has: a role the user does not hold, or loses later, gives the
+  token nothing.
+- It expires, after 90 days unless told otherwise and after two years at
+  most.
+- It can be revoked at once. Connections that logged in with it are refused
+  from the next request on, and their subscriptions are closed.
+
+The user is usually a service user, which has no password at all and can
+only log in with a token or a client certificate:
+
+```sh
+fibrilctl user add billing-svc --service
+fibrilctl access assign billing-svc producer worker
+```
+
+Creating a token prints it once. The broker keeps a hash, so a lost token
+is replaced, not recovered.
+
+```sh
+fibrilctl user token create billing-svc --label "invoice writer" --role producer --expires 30d
+```
+
+```text
+Token 3ca835a83708 for billing-svc, expires 2027-01-14 16:49:50 UTC. Roles: producer.
+It is shown this once. The service logs in as `billing-svc` with it as the password.
+fbt_3ca835a83708_9f2c...
+```
+
+Only the token goes to standard output, so a script can capture it:
+`TOKEN=$(fibrilctl user token create billing-svc --role producer)`. Without
+`--role` the token carries every role of the user, as they are at each
+request. The service then connects as `billing-svc` with the token as its
+password.
+
+```sh
+fibrilctl user token list billing-svc
+fibrilctl user token revoke billing-svc 3ca835a83708
+```
+
+```text
+ID            LABEL           ROLES                  CREATED (UTC)        BY        EXPIRES (UTC)        LAST USED (UTC)
+3ca835a83708  invoice writer  producer               2026-12-15 16:49:50  operator  2027-01-14 16:49:50  2026-12-15 16:52:11
+aa3674997622  dashboards      all roles of the user  2026-12-15 16:49:50  alice     2027-03-15 16:49:50  -
+```
+
+To rotate a token, create a new one, deploy it, and revoke the old one once
+its last-used time stops moving. Both work side by side in the meantime.
+
+A request refused because of the token's limit says so, and the audit lists
+it under the user and the token id:
+
+```text
+`publish` on `billing.invoices/default` denied, no rule in the user's roles allows it (token `aa3674997622` is limited to roles worker)
+```
+
+The same operations are on the dashboard's Access page and in the admin API:
+
+| Request | Does |
+| --- | --- |
+| `POST /admin/api/users` with `{ "username": "billing-svc", "service": true }` | Creates a service user |
+| `GET /admin/api/users/{user}/tokens` | Lists the user's tokens, never the token text |
+| `POST /admin/api/users/{user}/tokens` with `{ "label": "...", "roles": ["producer"], "expires_in_secs": 2592000 }` | Creates a token and returns it once as `token`. Every field is optional |
+| `DELETE /admin/api/users/{user}/tokens/{id}` | Revokes a token |
+
+A few things to know:
+
+- Managing tokens needs every action, like the rest of the admin API outside
+  the access routes.
+- Tokens work with or without a policy. Without one, a valid token may do
+  everything, as every user may, and can still expire or be revoked.
+- A token does not sign in to the admin API or the dashboard. Those take
+  the configured login or a user's password.
+- A user holds at most 32 tokens. Expired ones are cleared when the next is
+  created.
+- The last-used time is the last login with the token on the node that
+  answers, since that node started. In a cluster, each node knows its own.
+- An open connection notices an expired token on its next request. An idle
+  one keeps a subscription until its next heartbeat or topology tick.
+- Removing a user removes its tokens.
+
 ### Who may change the policy
 
 | Caller | May |
@@ -644,7 +743,8 @@ to users who hold every action, and anyone else gets a 403.
 ### Rolling it out
 
 1. Create the users first, including the one who will administer the policy.
-   The lockout guard only counts users that exist.
+   The lockout guard only counts users that exist and have a password, since
+   a service user cannot sign in to change the policy.
 2. Write a policy that gives every current user a role. A user left out can
    connect but is refused everything.
 3. Watch for refusals in client logs and tighten from there.

@@ -281,17 +281,22 @@ impl<B: PolicyBackend> AccessAdminService<B> {
             .map(String::from)
             .collect();
         let existing = self.users.snapshot();
-        if existing.document.users.is_empty()
-            || editors
-                .iter()
-                .any(|editor| existing.document.users.contains_key(editor))
-        {
+        // A service user does not count: it has no password, and a token
+        // does not sign in to the admin API, so it could not edit anything.
+        let can_sign_in = |editor: &String| {
+            existing
+                .document
+                .users
+                .get(editor)
+                .is_some_and(|user| !user.password_hash.is_empty())
+        };
+        if existing.document.users.is_empty() || editors.iter().any(can_sign_in) {
             Ok(editors)
         } else {
             Err(AccessPolicyUpdateError::Lockout(
                 "the policy would leave no existing user with `access.edit`, so nobody could \
-                 change it again. Give at least one existing user a role that allows \
-                 `access.edit` or `*` without resources"
+                 change it again. Give at least one existing user who has a password a role \
+                 that allows `access.edit` or `*` without resources"
                     .to_string(),
             ))
         }

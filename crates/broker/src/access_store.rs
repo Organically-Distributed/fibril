@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use stroma_core::{GlobalKey, GlobalStore, PutOutcome, StromaError};
 use tokio::sync::watch;
 
-use crate::auth_store::{NODE_PRINCIPAL, UserStoreManager};
+use crate::auth_store::{NODE_PRINCIPAL, TokenStanding, UserStoreManager, split_principal};
 
 const ACCESS_NAMESPACE: &str = "fibril";
 const ACCESS_KEY: &str = "access_policy";
@@ -281,6 +281,11 @@ impl AccessPolicyManager {
 /// - a connection with no user is denied, since there is no one to hold a
 ///   role;
 /// - everyone else is decided by the policy.
+///
+/// A connection that logged in with a service token is first checked for the
+/// token still being valid, with or without a policy, so revoking a token
+/// cuts off the connections that use it. Under a policy the token then
+/// counts only the roles it is limited to.
 #[derive(Clone)]
 pub struct AccessGate {
     policy: Arc<AccessPolicyManager>,
@@ -297,6 +302,9 @@ pub struct AccessGeneration {
     /// Part of the generation because defining the first user ends the
     /// default user's standing without touching the policy.
     any_users: bool,
+    /// Part of the generation because revoking a token, or removing its
+    /// user, changes the user document and not the policy.
+    users_version: u64,
     /// Distinguishes "no policy at version n" from the initial state.
     enforcing: bool,
 }
@@ -332,6 +340,7 @@ impl AccessGate {
         AccessGeneration {
             policy_version: current.version,
             any_users: self.users.has_users(),
+            users_version: self.users.version(),
             enforcing: current.policy.is_some(),
         }
     }
@@ -344,9 +353,6 @@ impl AccessGate {
         action: Action,
         resource: Option<Resource<'_>>,
     ) -> Result<(), String> {
-        let Some(policy) = self.policy.current.borrow().policy.clone() else {
-            return Ok(());
-        };
         let target = || match resource {
             Some(Resource {
                 topic,
@@ -355,22 +361,72 @@ impl AccessGate {
             Some(Resource { topic, group: None }) => format!(" on `{topic}`"),
             None => String::new(),
         };
-        let Some(principal) = principal else {
+        let (user, token) = match principal.map(split_principal) {
+            Some((user, token)) => (Some(user), token),
+            None => (None, None),
+        };
+        let token_roles = match (user, token) {
+            (Some(user), Some(id)) => match self.users.token_standing(user, id) {
+                TokenStanding::Active { roles, .. } => roles,
+                TokenStanding::Expired => {
+                    return Err(format!(
+                        "`{action}`{} denied, token `{id}` has expired",
+                        target()
+                    ));
+                }
+                TokenStanding::Gone => {
+                    return Err(format!(
+                        "`{action}`{} denied, token `{id}` was revoked",
+                        target()
+                    ));
+                }
+            },
+            _ => None,
+        };
+        let Some(policy) = self.policy.current.borrow().policy.clone() else {
+            return Ok(());
+        };
+        let Some(user) = user else {
             return Err(format!(
                 "`{action}`{} denied, access control is on and this connection has no user",
                 target()
             ));
         };
-        if principal == NODE_PRINCIPAL
-            || (principal == crate::auth_store::DEFAULT_USERNAME && !self.users.has_users())
+        if user == NODE_PRINCIPAL
+            || (user == crate::auth_store::DEFAULT_USERNAME && !self.users.has_users())
         {
             return Ok(());
         }
-        let decision = policy.check(principal, action, resource);
+        let only_roles: Option<Vec<&str>> = token_roles
+            .as_ref()
+            .map(|roles| roles.iter().map(String::as_str).collect());
+        let decision = policy.check_with_roles(user, only_roles.as_deref(), action, resource);
         if decision.is_allowed() {
             Ok(())
+        } else if let (Some(id), Some(roles)) = (token, &token_roles) {
+            // The same request may be allowed to the user and refused to the
+            // token, and the reply says which of the two was asked.
+            Err(format!(
+                "`{action}`{} {decision} (token `{id}` is limited to {})",
+                target(),
+                if roles.is_empty() {
+                    "no roles".to_string()
+                } else {
+                    format!("roles {}", roles.join(", "))
+                }
+            ))
         } else {
             Err(format!("`{action}`{} {decision}", target()))
+        }
+    }
+
+    /// When the token of a token login expires. `None` for any other
+    /// principal and for a token that is gone already.
+    pub fn token_expiry(&self, principal: &str) -> Option<u64> {
+        let (user, token) = split_principal(principal);
+        match self.users.token_standing(user, token?) {
+            TokenStanding::Active { expires_ms, .. } => Some(expires_ms),
+            _ => None,
         }
     }
 }
@@ -567,6 +623,142 @@ mod tests {
             .expect("create");
         assert!(gate.authorize(default_user, Action::Purge, orders).is_err());
         assert_ne!(enforcing, gate.generation());
+    }
+
+    #[tokio::test]
+    async fn a_token_login_is_held_to_its_roles_and_to_its_own_validity() {
+        use crate::auth_store::{TokenRecord, token_principal};
+
+        let (store, _dir) = open_store("access-token").await;
+        let users = Arc::new(
+            UserStoreManager::load_from_store(store.clone(), &[])
+                .await
+                .expect("load users"),
+        );
+        let manager = Arc::new(
+            AccessPolicyManager::load_from_store(store)
+                .await
+                .expect("load"),
+        );
+        let gate = AccessGate::new(manager.clone(), users.clone());
+        let orders = Some(Resource::group("orders", "default"));
+        users.add_service_user("svc").await.expect("create");
+
+        let later = fibril_util::unix_millis() + 60_000;
+        let mint = |roles: Option<&[&str]>| {
+            TokenRecord::mint(
+                "",
+                roles.map(|roles| roles.iter().map(|role| role.to_string()).collect()),
+                "tester",
+                later,
+            )
+        };
+        let reader = mint(Some(&["reader"]));
+        let full = mint(None);
+        let foreign = mint(Some(&["admin"]));
+        for token in [&reader, &full, &foreign] {
+            users
+                .add_token("svc", &token.id, token.record.clone())
+                .await
+                .expect("add token");
+        }
+        let as_reader = token_principal("svc", &reader.id);
+        let as_full = token_principal("svc", &full.id);
+        let as_foreign = token_principal("svc", &foreign.id);
+
+        // With no policy a valid token may do anything, as its user may.
+        assert!(
+            gate.authorize(Some(&as_reader), Action::Publish, orders)
+                .is_ok()
+        );
+        assert_eq!(gate.token_expiry(&as_reader), Some(later));
+        assert_eq!(gate.token_expiry("svc"), None);
+
+        let before = gate.generation();
+        manager
+            .replace(
+                0,
+                Some(policy(
+                    r#"{
+                        "roles": {
+                            "reader": { "allow": ["consume: **"] },
+                            "writer": { "allow": ["publish: **"] },
+                            "admin": { "allow": ["*"] }
+                        },
+                        "users": { "svc": ["reader", "writer"] }
+                    }"#,
+                )),
+                change("first"),
+            )
+            .await
+            .expect("store policy");
+        assert_ne!(before, gate.generation());
+
+        assert!(gate.authorize(Some("svc"), Action::Publish, orders).is_ok());
+        assert!(
+            gate.authorize(Some(&as_full), Action::Publish, orders)
+                .is_ok()
+        );
+        assert!(
+            gate.authorize(Some(&as_reader), Action::Consume, orders)
+                .is_ok()
+        );
+        assert_eq!(
+            gate.authorize(Some(&as_reader), Action::Publish, orders),
+            Err(format!(
+                "`publish` on `orders/default` denied, no rule in the user's roles allows it \
+                 (token `{}` is limited to roles reader)",
+                reader.id
+            ))
+        );
+        // A token never does more than its user: a role the user does not
+        // hold gives it nothing, whatever the token names.
+        assert!(
+            gate.authorize(Some(&as_foreign), Action::Consume, orders)
+                .is_err()
+        );
+        assert!(
+            gate.authorize(Some(&as_foreign), Action::Purge, orders)
+                .is_err()
+        );
+
+        // Revoking changes the generation, so remembered decisions go, and
+        // the token is refused from then on, policy or not.
+        let before = gate.generation();
+        users.revoke_token("svc", &reader.id).await.expect("revoke");
+        assert_ne!(before, gate.generation());
+        let refused = gate
+            .authorize(Some(&as_reader), Action::Consume, orders)
+            .expect_err("revoked");
+        assert!(refused.contains("was revoked"), "{refused}");
+
+        let version = manager.snapshot().version;
+        manager
+            .replace(version, None, change("off"))
+            .await
+            .expect("turn off");
+        assert!(
+            gate.authorize(Some(&as_full), Action::Purge, orders)
+                .is_ok()
+        );
+        assert!(
+            gate.authorize(Some(&as_reader), Action::Consume, orders)
+                .is_err()
+        );
+
+        let stale = TokenRecord::mint("", None, "tester", fibril_util::unix_millis() - 1);
+        users
+            .add_token("svc", &stale.id, stale.record)
+            .await
+            .expect("add expired");
+        let refused = gate
+            .authorize(
+                Some(&token_principal("svc", &stale.id)),
+                Action::Consume,
+                orders,
+            )
+            .expect_err("expired");
+        assert!(refused.contains("has expired"), "{refused}");
     }
 
     #[tokio::test]

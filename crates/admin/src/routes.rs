@@ -1533,7 +1533,170 @@ pub async fn update_runtime_settings(
 #[serde(deny_unknown_fields)]
 pub struct UpsertUserRequest {
     pub username: String,
+    #[serde(default)]
     pub password: String,
+    /// Create a service user: no password, logs in with tokens.
+    #[serde(default)]
+    pub service: bool,
+}
+
+/// Lifetime of a token when the request names none.
+const TOKEN_DEFAULT_LIFETIME_SECS: u64 = 90 * 24 * 3600;
+/// Longest lifetime a token can be given. A token is meant to be rotated,
+/// and a bound keeps a forgotten one from living forever.
+const TOKEN_MAX_LIFETIME_SECS: u64 = 2 * 365 * 24 * 3600;
+const TOKEN_LABEL_MAX: usize = 64;
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTokenRequest {
+    #[serde(default)]
+    pub label: String,
+    /// Roles to limit the token to, each one a role of the user. Absent
+    /// carries every role of the user, now and as they change.
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
+    /// Seconds until the token expires.
+    #[serde(default)]
+    pub expires_in_secs: Option<u64>,
+}
+
+/// A lifetime in its largest whole unit, for the audit.
+fn lifetime_text(secs: u64) -> String {
+    let (count, unit) = match secs {
+        s if s >= 86_400 => (s / 86_400, "day"),
+        s if s >= 3_600 => (s / 3_600, "hour"),
+        s if s >= 60 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+pub async fn list_tokens(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(username): axum::extract::Path<String>,
+) -> Result<Response, StatusCode> {
+    check_auth(&server, &headers).await?;
+    let Some(users) = &server.users else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(match users.list_tokens(&username).await {
+        Ok(tokens) => Json(tokens).into_response(),
+        Err(message) => admin_error(StatusCode::NOT_FOUND, "unknown_user", message),
+    })
+}
+
+pub async fn create_token(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path(username): axum::extract::Path<String>,
+    Json(request): Json<CreateTokenRequest>,
+) -> Result<Response, StatusCode> {
+    let caller = check_auth(&server, &headers).await?;
+    let Some(users) = &server.users else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let invalid = |message: String| admin_error(StatusCode::BAD_REQUEST, "invalid_token", message);
+
+    let label = request.label.trim().to_string();
+    if label.chars().count() > TOKEN_LABEL_MAX || label.chars().any(char::is_control) {
+        return Ok(invalid(format!(
+            "the label must be at most {TOKEN_LABEL_MAX} characters on one line"
+        )));
+    }
+    let lifetime = request
+        .expires_in_secs
+        .unwrap_or(TOKEN_DEFAULT_LIFETIME_SECS);
+    if lifetime == 0 || lifetime > TOKEN_MAX_LIFETIME_SECS {
+        return Ok(invalid(format!(
+            "expires_in_secs must be between 1 and {TOKEN_MAX_LIFETIME_SECS} (two years)"
+        )));
+    }
+    // A token is limited to roles its user holds. Naming any other role is
+    // most likely a typo, and a token silently without the role it was
+    // made for would only show up as refusals in the service.
+    if let Some(roles) = &request.roles {
+        let policy = match &server.access {
+            Some(access) => access.policy().await.ok().and_then(|view| view.policy),
+            None => None,
+        };
+        let held = policy
+            .as_ref()
+            .and_then(|policy| policy.users.get(&username))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(missing) = roles.iter().find(|role| !held.contains(role)) {
+            return Ok(invalid(if policy.is_none() {
+                "no access policy is set, so there are no roles to limit a token to".to_string()
+            } else {
+                format!(
+                    "user `{username}` does not hold role `{missing}`. A token can only be \
+                     limited to roles of its user"
+                )
+            }));
+        }
+    }
+
+    let expires_ms = fibril_util::unix_millis().saturating_add(lifetime.saturating_mul(1000));
+    let spec = crate::server::NewTokenSpec {
+        label: label.clone(),
+        roles: request.roles.clone(),
+        expires_ms,
+        created_by: caller.name().to_string(),
+    };
+    Ok(match users.create_token(&username, spec).await {
+        Ok(created) => {
+            let roles = match &request.roles {
+                Some(roles) if roles.is_empty() => "no roles".to_string(),
+                Some(roles) => format!("roles {}", roles.join(", ")),
+                None => "all roles of the user".to_string(),
+            };
+            server.audit.record_by(
+                caller.name(),
+                "token_created",
+                "warning",
+                username.clone(),
+                format!(
+                    "Token {}{} created with {roles}, valid for {}",
+                    created.id,
+                    if label.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({label})")
+                    },
+                    lifetime_text(lifetime)
+                ),
+            );
+            Json(created).into_response()
+        }
+        Err(message) => admin_error(StatusCode::BAD_REQUEST, "token_create_failed", message),
+    })
+}
+
+pub async fn revoke_token(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Path((username, id)): axum::extract::Path<(String, String)>,
+) -> Result<Response, StatusCode> {
+    let caller = check_auth(&server, &headers).await?;
+    let Some(users) = &server.users else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(match users.revoke_token(&username, &id).await {
+        Ok(()) => {
+            server.audit.record_by(
+                caller.name(),
+                "token_revoked",
+                "warning",
+                username.clone(),
+                format!("Token {id} revoked"),
+            );
+            Json(serde_json::json!({ "status": "revoked", "username": username, "id": id }))
+                .into_response()
+        }
+        Err(message) => admin_error(StatusCode::NOT_FOUND, "token_revoke_failed", message),
+    })
 }
 
 pub async fn list_users(
@@ -1559,17 +1722,28 @@ pub async fn upsert_user(
     let Some(users) = &server.users else {
         return Err(StatusCode::NOT_FOUND);
     };
-    if request.password.trim().is_empty() {
+    if request.service && !request.password.is_empty() {
+        return Ok(admin_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_user",
+            "a service user has no password, leave it out",
+        ));
+    }
+    if !request.service && request.password.trim().is_empty() {
         return Ok(admin_error(
             StatusCode::BAD_REQUEST,
             "invalid_user",
             "password must not be empty",
         ));
     }
-    match users
-        .upsert_user(&request.username, &request.password)
-        .await
-    {
+    let saved = if request.service {
+        users.add_service_user(&request.username).await
+    } else {
+        users
+            .upsert_user(&request.username, &request.password)
+            .await
+    };
+    match saved {
         Ok(()) => {
             // Creating a user and changing a password are one call, and the
             // store does not say which it was.
@@ -1578,7 +1752,11 @@ pub async fn upsert_user(
                 "user_saved",
                 "warning",
                 request.username.clone(),
-                "User created or password changed",
+                if request.service {
+                    "Service user created"
+                } else {
+                    "User created or password changed"
+                },
             );
             Ok((
                 StatusCode::OK,
