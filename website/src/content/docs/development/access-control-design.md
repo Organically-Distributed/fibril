@@ -14,6 +14,8 @@ The policy document keeps its own history: each write records its author,
 time and a note, and the last 20 replaced versions stay inside the document,
 so one compare-and-set replaces policy and history together and both
 replicate as one value. A rollback writes an earlier version as a new one.
+The audit records admin API changes with their author and the requests the
+policy refused on client connections.
 The effective access view lists what one user may do: administration
 actions, data actions by resource pattern with deny rules applied, and the
 exact answer for named queues, through `fibrilctl access user`, the admin
@@ -293,6 +295,18 @@ MCP server.
   resource and the outcome. This needs no configuration. Denied requests are
   logged once per connection, user, action and resource, so a misbehaving
   client cannot flood the log.
+
+  As built, one log per node takes entries from the admin routes and from
+  client connections. It sits in the broker crate, since the protocol
+  handler and the admin server both record into it and neither depends on
+  the other. Each entry goes to a bounded in-memory ring, which the admin
+  API and the dashboard serve, and to the broker log under the
+  `fibril::audit` target, which is the durable copy. Reusing the log
+  pipeline is what keeps the audit free of configuration and of storage of
+  its own, at the cost of the API only reaching back to the last restart.
+  The per-connection refusal set is cleared when the policy or the user
+  changes, since a refusal under a new policy is news again. Token changes
+  wait for service tokens, and entries are not yet gathered across nodes.
 - **Check a policy file.** `fibrilctl access apply policy.toml --dry-run`
   sends the file to the broker's own validation and prints every problem,
   so typos fail before they reach a cluster. `fibrilctl access export`
@@ -362,7 +376,8 @@ action, so admitting users never gives one of them more than their roles.
 5. Forwarded session checks on both ends.
 6. `fibrilctl access` commands and the effective access view (both
    implemented, see the operator guide).
-7. The audit of allowed destructive and administrative actions.
+7. The audit of allowed destructive and administrative actions
+   (implemented for the admin API and for refusals on client connections).
 8. Service tokens.
 
 ## Test plan

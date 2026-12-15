@@ -341,7 +341,7 @@ pub async fn create_stream(
     headers: axum::http::HeaderMap,
     Json(request): Json<CreateStreamRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
     if request.topic.trim().is_empty() {
         return Ok(admin_error(
@@ -414,7 +414,8 @@ pub async fn create_stream(
         .await
     {
         Ok(()) => {
-            server.audit.record(
+            server.audit.record_by(
+                caller.name(),
                 "stream_declared",
                 "info",
                 request.topic.clone(),
@@ -453,10 +454,12 @@ fn locked_status() -> StatusCode {
     StatusCode::from_u16(423).unwrap_or(StatusCode::CONFLICT)
 }
 
+/// Admit a caller to a route outside the access API and say who it is, for
+/// the audit.
 pub(crate) async fn check_auth(
     server: &AdminServer,
     headers: &axum::http::HeaderMap,
-) -> Result<(), StatusCode> {
+) -> Result<crate::auth::AdminCaller, StatusCode> {
     server.authorize(headers).await
 }
 
@@ -898,7 +901,7 @@ pub async fn add_coordination_voting_member(
     headers: axum::http::HeaderMap,
     Json(request): Json<AddCoordinationVotingMemberRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
     if request.addr.parse::<std::net::SocketAddr>().is_err() {
         return Ok(admin_error(
@@ -916,8 +919,16 @@ pub async fn add_coordination_voting_member(
         ));
     };
 
+    let member_id = request.id;
     match manager.add_voting_member(request.id, request.addr).await {
         Ok(coordination) => {
+            server.audit.record_by(
+                caller.name(),
+                "voting_member_added",
+                "warning",
+                format!("node {member_id}"),
+                "Added as a coordination voting member",
+            );
             Ok(Json(serde_json::json!({ "coordination": coordination })).into_response())
         }
         Err(error) => Ok(admin_error(
@@ -933,7 +944,7 @@ pub async fn remove_coordination_voting_member(
     headers: axum::http::HeaderMap,
     Json(request): Json<RemoveCoordinationVotingMemberRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
     let Some(manager) = &server.coordination_membership else {
         return Ok(admin_error(
@@ -945,6 +956,13 @@ pub async fn remove_coordination_voting_member(
 
     match manager.remove_voting_member(request.id).await {
         Ok(coordination) => {
+            server.audit.record_by(
+                caller.name(),
+                "voting_member_removed",
+                "warning",
+                format!("node {}", request.id),
+                "Removed from the coordination voting members",
+            );
             Ok(Json(serde_json::json!({ "coordination": coordination })).into_response())
         }
         Err(error) => Ok(admin_error(
@@ -961,7 +979,7 @@ pub async fn repartition_queue(
     headers: axum::http::HeaderMap,
     Json(request): Json<RepartitionQueueRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
     if request.partition_count == 0 {
         return Ok(admin_error(
@@ -979,6 +997,7 @@ pub async fn repartition_queue(
         ));
     };
 
+    let topic = request.topic.clone();
     match manager
         .repartition(
             request.topic,
@@ -988,6 +1007,13 @@ pub async fn repartition_queue(
         .await
     {
         Ok(partitioning) => {
+            server.audit.record_by(
+                caller.name(),
+                "queue_repartitioned",
+                "warning",
+                topic,
+                format!("Repartitioned to {} partitions", request.partition_count),
+            );
             Ok(Json(serde_json::json!({ "partitioning": partitioning })).into_response())
         }
         Err(error) => Ok(admin_error(
@@ -1025,7 +1051,7 @@ async fn recovery_override(
     request: RecoveryResourceRequest,
     accept_loss: bool,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
     if accept_loss && !request.confirm_data_loss {
         return Ok(admin_error(
             StatusCode::BAD_REQUEST,
@@ -1064,7 +1090,13 @@ async fn recovery_override(
     };
     match result {
         Ok(value) => {
-            server.audit.record(action, "warning", target, format!("{action} committed"));
+            server.audit.record_by(
+                caller.name(),
+                action,
+                "warning",
+                target,
+                format!("{action} committed"),
+            );
             Ok(Json(serde_json::json!({ action: value })).into_response())
         }
         Err(error) => Ok(admin_error(StatusCode::CONFLICT, "recovery_override_refused", error)),
@@ -1101,7 +1133,7 @@ pub async fn reload_tls(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
     let Some(reload) = &server.tls_reload else {
         return Ok(admin_error(
             StatusCode::NOT_FOUND,
@@ -1110,11 +1142,20 @@ pub async fn reload_tls(
         ));
     };
     match reload() {
-        Ok(fingerprint) => Ok(Json(serde_json::json!({
-            "reloaded": true,
-            "leaf_sha256": fingerprint,
-        }))
-        .into_response()),
+        Ok(fingerprint) => {
+            server.audit.record_by(
+                caller.name(),
+                "tls_reloaded",
+                "info",
+                "tls",
+                format!("Certificate reloaded, leaf {fingerprint}"),
+            );
+            Ok(Json(serde_json::json!({
+                "reloaded": true,
+                "leaf_sha256": fingerprint,
+            }))
+            .into_response())
+        }
         Err(message) => Ok(admin_error(
             StatusCode::BAD_REQUEST,
             "tls_reload_rejected",
@@ -1156,7 +1197,7 @@ pub async fn publish_test_message(
     headers: axum::http::HeaderMap,
     Json(request): Json<TestPublishRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
     let Some(publisher) = &server.test_publisher else {
         return Ok(admin_error(
@@ -1190,7 +1231,8 @@ pub async fn publish_test_message(
         .await
     {
         Ok(outcome) => {
-            server.audit.record(
+            server.audit.record_by(
+                caller.name(),
                 "test_publish",
                 "info",
                 topic.to_string(),
@@ -1211,7 +1253,7 @@ pub async fn drain(
     headers: axum::http::HeaderMap,
     Json(request): Json<DrainRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
     let Some(controller) = &server.drain else {
         return Ok(admin_error(
@@ -1225,7 +1267,8 @@ pub async fn drain(
     let outcome = controller
         .announce_drain(request.grace_ms, request.message)
         .await;
-    server.audit.record(
+    server.audit.record_by(
+        caller.name(),
         "drain",
         "warning",
         message,
@@ -1293,14 +1336,15 @@ pub async fn update_local_storage_settings(
     Json(request): Json<fibril_broker::local_storage_settings::LocalStorageUpdate>,
 ) -> Result<Response, StatusCode> {
     use fibril_broker::local_storage_settings::LocalStorageError;
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
     let settings = server
         .local_storage_settings
         .as_ref()
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(match settings.update(request).await {
         Ok(status) => {
-            server.audit.record(
+            server.audit.record_by(
+                caller.name(),
                 "local_storage_settings",
                 "info",
                 format!("Node {} storage settings accepted", status.node_id),
@@ -1353,7 +1397,7 @@ pub async fn update_runtime_settings(
     headers: axum::http::HeaderMap,
     Json(request): Json<UpdateRuntimeSettingsRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
     let Some(runtime_settings) = &server.runtime_settings else {
         return Err(StatusCode::NOT_FOUND);
@@ -1392,6 +1436,13 @@ pub async fn update_runtime_settings(
                         "cluster runtime settings committed but local cache update failed"
                     );
                 }
+                server.audit.record_by(
+                    caller.name(),
+                    "settings_changed",
+                    "info",
+                    "runtime settings",
+                    format!("Runtime settings stored as version {}", snapshot.version),
+                );
                 return Ok((
                     StatusCode::OK,
                     Json(RuntimeSettingsResponse::new(
@@ -1430,16 +1481,25 @@ pub async fn update_runtime_settings(
         .update(request.expected_version, request.settings)
         .await
     {
-        Ok(RuntimeSettingsUpdateOutcome::Stored(snapshot)) => Ok((
-            StatusCode::OK,
-            Json(RuntimeSettingsResponse::new(
-                server.runtime_settings_cluster.is_some(),
-                snapshot,
-                locks,
-                runtime_settings,
-            )),
-        )
-            .into_response()),
+        Ok(RuntimeSettingsUpdateOutcome::Stored(snapshot)) => {
+            server.audit.record_by(
+                caller.name(),
+                "settings_changed",
+                "info",
+                "runtime settings",
+                format!("Runtime settings stored as version {}", snapshot.version),
+            );
+            Ok((
+                StatusCode::OK,
+                Json(RuntimeSettingsResponse::new(
+                    server.runtime_settings_cluster.is_some(),
+                    snapshot,
+                    locks,
+                    runtime_settings,
+                )),
+            )
+                .into_response())
+        }
         Ok(RuntimeSettingsUpdateOutcome::Conflict(snapshot)) => Ok((
             StatusCode::CONFLICT,
             Json(RuntimeSettingsResponse::new(
@@ -1495,7 +1555,7 @@ pub async fn upsert_user(
     headers: axum::http::HeaderMap,
     Json(request): Json<UpsertUserRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
     let Some(users) = &server.users else {
         return Err(StatusCode::NOT_FOUND);
     };
@@ -1510,11 +1570,22 @@ pub async fn upsert_user(
         .upsert_user(&request.username, &request.password)
         .await
     {
-        Ok(()) => Ok((
-            StatusCode::OK,
-            Json(serde_json::json!({ "status": "ok", "username": request.username })),
-        )
-            .into_response()),
+        Ok(()) => {
+            // Creating a user and changing a password are one call, and the
+            // store does not say which it was.
+            server.audit.record_by(
+                caller.name(),
+                "user_saved",
+                "warning",
+                request.username.clone(),
+                "User created or password changed",
+            );
+            Ok((
+                StatusCode::OK,
+                Json(serde_json::json!({ "status": "ok", "username": request.username })),
+            )
+                .into_response())
+        }
         Err(message) => Ok(admin_error(
             StatusCode::BAD_REQUEST,
             "user_update_failed",
@@ -1528,16 +1599,25 @@ pub async fn remove_user(
     headers: axum::http::HeaderMap,
     axum::extract::Path(username): axum::extract::Path<String>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
     let Some(users) = &server.users else {
         return Err(StatusCode::NOT_FOUND);
     };
     match users.remove_user(&username).await {
-        Ok(()) => Ok((
-            StatusCode::OK,
-            Json(serde_json::json!({ "status": "removed", "username": username })),
-        )
-            .into_response()),
+        Ok(()) => {
+            server.audit.record_by(
+                caller.name(),
+                "user_removed",
+                "warning",
+                username.clone(),
+                "User removed",
+            );
+            Ok((
+                StatusCode::OK,
+                Json(serde_json::json!({ "status": "removed", "username": username })),
+            )
+                .into_response())
+        }
         Err(message) => Ok(admin_error(
             StatusCode::BAD_REQUEST,
             "user_remove_failed",
@@ -1568,12 +1648,36 @@ async fn access_caller<'a>(
     Ok((caller, access))
 }
 
+/// Answer a policy write and put it in the audit. A change the caller's
+/// `access.edit` does not cover is recorded as refused, since an attempt to
+/// reach past a delegated scope is worth seeing. Invalid input and version
+/// conflicts are ordinary editing and are left out.
 fn access_update_response(
+    server: &AdminServer,
+    caller: &crate::auth::AdminCaller,
+    subject: &str,
+    done: &str,
     result: Result<crate::server::AccessPolicyView, crate::server::AccessPolicyUpdateError>,
 ) -> Response {
     match result {
-        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
-        Err(error) => access_error_response(error),
+        Ok(view) => {
+            server.audit.record_by(
+                caller.name(),
+                "access_changed",
+                "warning",
+                subject,
+                format!("{done}, policy version {}", view.version),
+            );
+            (StatusCode::OK, Json(view)).into_response()
+        }
+        Err(error) => {
+            if let crate::server::AccessPolicyUpdateError::Forbidden(message) = &error {
+                server
+                    .audit
+                    .refused(caller.name(), "access_changed", subject, message.clone());
+            }
+            access_error_response(error)
+        }
     }
 }
 
@@ -1629,10 +1733,16 @@ pub async fn replace_access_policy(
     Json(request): Json<ReplaceAccessPolicyRequest>,
 ) -> Result<Response, StatusCode> {
     let (caller, access) = access_caller(&server, &headers).await?;
+    let done = if request.policy.is_some() {
+        "Policy replaced"
+    } else {
+        "Access control turned off"
+    };
+    let result = access
+        .replace_policy(&caller, request.expected_version, request.policy)
+        .await;
     Ok(access_update_response(
-        access
-            .replace_policy(&caller, request.expected_version, request.policy)
-            .await,
+        &server, &caller, "policy", done, result,
     ))
 }
 
@@ -1660,8 +1770,13 @@ pub async fn rollback_access_policy(
     Json(request): Json<RollbackAccessPolicyRequest>,
 ) -> Result<Response, StatusCode> {
     let (caller, access) = access_caller(&server, &headers).await?;
+    let result = access.rollback(&caller, request.version).await;
     Ok(access_update_response(
-        access.rollback(&caller, request.version).await,
+        &server,
+        &caller,
+        "policy",
+        &format!("Rolled back to version {}", request.version),
+        result,
     ))
 }
 
@@ -1720,8 +1835,13 @@ pub async fn put_access_role(
     Json(spec): Json<fibril_broker::access::RoleSpec>,
 ) -> Result<Response, StatusCode> {
     let (caller, access) = access_caller(&server, &headers).await?;
+    let result = access.put_role(&caller, &role, spec).await;
     Ok(access_update_response(
-        access.put_role(&caller, &role, spec).await,
+        &server,
+        &caller,
+        &format!("role {role}"),
+        "Role saved",
+        result,
     ))
 }
 
@@ -1731,8 +1851,13 @@ pub async fn delete_access_role(
     axum::extract::Path(role): axum::extract::Path<String>,
 ) -> Result<Response, StatusCode> {
     let (caller, access) = access_caller(&server, &headers).await?;
+    let result = access.delete_role(&caller, &role).await;
     Ok(access_update_response(
-        access.delete_role(&caller, &role).await,
+        &server,
+        &caller,
+        &format!("role {role}"),
+        "Role deleted",
+        result,
     ))
 }
 
@@ -1749,8 +1874,18 @@ pub async fn set_access_user_roles(
     Json(request): Json<SetAccessUserRolesRequest>,
 ) -> Result<Response, StatusCode> {
     let (caller, access) = access_caller(&server, &headers).await?;
+    let done = if request.roles.is_empty() {
+        "Removed from the policy".to_string()
+    } else {
+        format!("Roles set to {}", request.roles.join(", "))
+    };
+    let result = access.set_user_roles(&caller, &user, request.roles).await;
     Ok(access_update_response(
-        access.set_user_roles(&caller, &user, request.roles).await,
+        &server,
+        &caller,
+        &format!("user {user}"),
+        &done,
+        result,
     ))
 }
 
@@ -1776,8 +1911,12 @@ pub async fn update_global_dlq(
     headers: axum::http::HeaderMap,
     Json(request): Json<UpdateGlobalDlqRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
+    let described = match &request.target {
+        Some(target) => format!("Global dead-letter target set to {}", target.topic),
+        None => "Global dead-letter target cleared".to_string(),
+    };
     let target = match request.target {
         Some(target) => {
             let group = normalize_group(target.group);
@@ -1801,6 +1940,13 @@ pub async fn update_global_dlq(
         .await
     {
         Ok(GlobalDlqUpdateOutcome::Stored(snapshot)) => {
+            server.audit.record_by(
+                caller.name(),
+                "global_dlq_changed",
+                "info",
+                "global dlq",
+                described,
+            );
             Ok((StatusCode::OK, Json(GlobalDlqView::from(snapshot))).into_response())
         }
         Ok(GlobalDlqUpdateOutcome::Conflict(snapshot)) => {
@@ -1827,7 +1973,7 @@ pub async fn update_queue_dlq(
     headers: axum::http::HeaderMap,
     Json(request): Json<UpdateQueueDlqRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
     let policy = match request.policy {
         QueueDlqPolicyRequest::Discard => DLQDiscardPolicyWire::Discard,
@@ -1871,7 +2017,16 @@ pub async fn update_queue_dlq(
         .declare_queue(&request.topic, 0, group.as_deref(), meta)
         .await
     {
-        Ok(()) => Ok((StatusCode::OK, Json(QueueDlqResponse { status: "stored" })).into_response()),
+        Ok(()) => {
+            server.audit.record_by(
+                caller.name(),
+                "queue_dlq_changed",
+                "info",
+                request.topic.clone(),
+                "Dead-letter policy changed",
+            );
+            Ok((StatusCode::OK, Json(QueueDlqResponse { status: "stored" })).into_response())
+        }
         Err(err @ StromaError::InvalidArgument(_)) => Ok(admin_error(
             StatusCode::BAD_REQUEST,
             "invalid_queue_dlq",
@@ -1901,7 +2056,7 @@ pub async fn create_queue(
     headers: axum::http::HeaderMap,
     Json(request): Json<CreateQueueRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
     if request.topic.trim().is_empty() {
         return Ok(admin_error(
@@ -2020,7 +2175,8 @@ pub async fn create_queue(
         }
     }
 
-    server.audit.record(
+    server.audit.record_by(
+        caller.name(),
         "queue_declared",
         "info",
         request.topic.clone(),
@@ -2053,7 +2209,7 @@ pub async fn delete_queue(
     headers: axum::http::HeaderMap,
     Json(request): Json<DeleteQueueRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
     if request.topic.trim().is_empty() {
         return Ok(admin_error(
@@ -2114,7 +2270,8 @@ pub async fn delete_queue(
         closer(&request.topic, group.as_deref());
     }
 
-    server.audit.record(
+    server.audit.record_by(
+        caller.name(),
         "queue_deleted",
         "warning",
         request.topic.clone(),
@@ -2135,7 +2292,7 @@ pub async fn replay_dead_letters(
     headers: axum::http::HeaderMap,
     Json(request): Json<ReplayDeadLettersRequest>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
 
     if request.offsets.is_empty() {
         return Ok(admin_error(
@@ -2158,7 +2315,16 @@ pub async fn replay_dead_letters(
         .replay_dead_letters(&request.dlq_topic, dlq_group.as_deref(), &request.offsets)
         .await
     {
-        Ok(report) => Ok((StatusCode::OK, Json(report)).into_response()),
+        Ok(report) => {
+            server.audit.record_by(
+                caller.name(),
+                "dlq_replayed",
+                "warning",
+                request.dlq_topic.clone(),
+                format!("Replay of {} dead letters requested", request.offsets.len()),
+            );
+            Ok((StatusCode::OK, Json(report)).into_response())
+        }
         Err(err @ StromaError::InvalidArgument(_)) => Ok(admin_error(
             StatusCode::BAD_REQUEST,
             "invalid_dlq_replay_request",
@@ -2220,19 +2386,28 @@ pub async fn repair_partition(
     headers: axum::http::HeaderMap,
     Query(query): Query<RepairPartitionQuery>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers).await?;
     let group = normalize_group(query.group);
     match server
         .storage
         .repair_partition(&query.topic, query.partition, group.as_deref())
         .await
     {
-        Ok(()) => Ok(Json(serde_json::json!({
-            "repaired": true,
-            "topic": query.topic,
-            "partition": query.partition,
-        }))
-        .into_response()),
+        Ok(()) => {
+            server.audit.record_by(
+                caller.name(),
+                "partition_repaired",
+                "warning",
+                format!("{}/{}", query.topic, query.partition),
+                "Quarantined partition repaired",
+            );
+            Ok(Json(serde_json::json!({
+                "repaired": true,
+                "topic": query.topic,
+                "partition": query.partition,
+            }))
+            .into_response())
+        }
         Err(err) => Ok(admin_error(
             StatusCode::BAD_REQUEST,
             "repair_failed",

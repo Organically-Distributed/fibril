@@ -285,6 +285,36 @@ async fn policy_edits_are_limited_by_the_callers_access_edit() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "access_policy_lockout");
 
+    // The audit holds each change under its author, and the attempts that
+    // reached past a delegated scope as refused. It is open only to callers
+    // who hold every action.
+    let (status, audit) = api.get(alice, "/audit").await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let entries = audit["entries"].as_array().expect("entries");
+    let any = |actor: &str, outcome: &str, subject: &str| {
+        entries.iter().any(|entry| {
+            entry["kind"] == "access_changed"
+                && entry["actor"] == actor
+                && entry["outcome"] == outcome
+                && entry["subject"] == subject
+        })
+    };
+    assert!(any("alice", "done", "role support"), "{audit}");
+    assert!(
+        entries.iter().any(|entry| entry["actor"] == "pat"
+            && entry["outcome"] == "refused"
+            && entry["kind"] == "access_changed"),
+        "{audit}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["actor"] == "pat" && entry["outcome"] == "done"),
+        "{audit}"
+    );
+    let (status, _) = api.get(pat, "/audit").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // Effective access: the summary by pattern, the delegated scope, and
     // an exact answer for each queue the caller names.
     let question = json!({

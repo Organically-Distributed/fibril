@@ -1,13 +1,16 @@
 {% extends "layout.html" %}
 {% block content %}
 <h4 class="metrics-header">Activity</h4>
-<p class="page-desc">What happened on this broker: operator actions, attention
+<p class="page-desc">What happened on this broker and who did it: changes made
+  through the admin API, requests the access policy refused, attention
   conditions raised and resolved, and cluster membership changes. Held in
   memory (the newest 512 entries) and reset on restart - the broker log is the
-  durable trail.</p>
+  durable trail, under the <span class="mono">fibril::audit</span> target.</p>
 
 <div class="queue-controls">
-  <input id="feed-search" type="search" placeholder="filter by kind, subject, or text" />
+  <input id="feed-search" type="search" placeholder="filter by who, kind, subject, or text" />
+  <label class="feed-toggle"><input id="feed-refused" type="checkbox"> Refused only</label>
+  <label class="feed-toggle"><input id="feed-people" type="checkbox"> Hide broker's own entries</label>
 </div>
 
 <div class="queue-table-wrap">
@@ -16,6 +19,7 @@
       <tr>
         <th>When</th>
         <th>Severity</th>
+        <th>By</th>
         <th>Kind</th>
         <th>Subject</th>
         <th>Detail</th>
@@ -47,14 +51,19 @@ function kindChip(kind) {
 function render(bundle) {
   const entries = (bundle.audit && bundle.audit.entries) || [];
   const search = (document.getElementById("feed-search")?.value || "").trim().toLowerCase();
+  const refusedOnly = document.getElementById("feed-refused").checked;
+  const peopleOnly = document.getElementById("feed-people").checked;
   const visible = entries.filter((e) =>
-    !search || `${e.kind} ${e.subject} ${e.detail}`.toLowerCase().includes(search));
+    (!refusedOnly || e.outcome === "refused") &&
+    (!peopleOnly || e.actor) &&
+    (!search || `${e.actor || ""} ${e.kind} ${e.subject} ${e.detail}`.toLowerCase().includes(search)));
 
   document.getElementById("feed-empty").hidden = visible.length > 0;
   document.getElementById("feed-rows").innerHTML = visible.map((e) => `
     <tr>
       <td class="v-dim" title="${new Date(e.at_ms).toLocaleString()}">${timeAgoShort(e.at_ms / 1000)}</td>
-      <td>${severityChip(e.severity)}</td>
+      <td>${e.outcome === "refused" ? '<span class="chip-bad">refused</span>' : severityChip(e.severity)}</td>
+      <td class="mono">${e.actor ? escapeHtml(e.actor) : '<span class="v-dim" title="Derived by the broker itself">broker</span>'}</td>
       <td>${kindChip(e.kind)}</td>
       <td class="mono">${escapeHtml(e.subject)}</td>
       <td>${escapeHtml(e.detail)}</td>
@@ -70,6 +79,9 @@ async function refresh() {
   render({ audit });
 }
 wireUrlFilter(document.getElementById("feed-search"), "q", refresh);
+for (const id of ["feed-refused", "feed-people"]) {
+  document.getElementById(id).addEventListener("change", refresh);
+}
 liveData(["audit"], render, refresh);
 </script>
 {% endblock %}

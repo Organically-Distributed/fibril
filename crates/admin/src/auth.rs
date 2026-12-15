@@ -18,6 +18,17 @@ pub enum AdminCaller {
     User(String),
 }
 
+impl AdminCaller {
+    /// The name recorded as the author of a change: the user, or `operator`
+    /// for the configured admin login, which has no user name of its own.
+    pub fn name(&self) -> &str {
+        match self {
+            AdminCaller::Operator => "operator",
+            AdminCaller::User(name) => name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AdminSessions {
     tokens: Arc<DashMap<String, AdminCaller>>,

@@ -10,7 +10,7 @@
 //! explanation built for the reply, and not storing them means a client
 //! probing many names cannot grow the map.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fibril_broker::access::{Action, ActionSet, DEFAULT_GROUP, Resource};
 use fibril_broker::access_store::{AccessGate, AccessGeneration};
@@ -19,6 +19,12 @@ use fibril_broker::access_store::{AccessGate, AccessGeneration};
 /// Far above what one connection uses, it only bounds memory against a
 /// connection that walks through an unbounded set of allowed names.
 const MAX_REMEMBERED_TOPICS: usize = 4096;
+
+/// Distinct refusals one connection records in the audit. A refusal is
+/// recorded once per action and resource, and this bounds what a client
+/// that probes many names can add, so it cannot push everything else out of
+/// the audit or flood the log.
+const MAX_AUDITED_REFUSALS: usize = 32;
 
 struct GroupDecisions {
     group: Box<str>,
@@ -31,6 +37,8 @@ pub(crate) struct ConnectionAccess {
     /// Topic to its groups. A topic rarely has more than a few groups on one
     /// connection, so the inner list is scanned.
     allowed: HashMap<String, Vec<GroupDecisions>>,
+    /// Refusals already in the audit, as action and `topic/group`.
+    audited: HashSet<(Action, String)>,
 }
 
 impl ConnectionAccess {
@@ -45,6 +53,7 @@ impl ConnectionAccess {
             gate,
             generation,
             allowed: HashMap::new(),
+            audited: HashSet::new(),
         }
     }
 
@@ -61,12 +70,54 @@ impl ConnectionAccess {
         }
         self.generation = current;
         self.allowed.clear();
+        // A refusal under the new policy is news again.
+        self.audited.clear();
         true
     }
 
     /// Drop remembered decisions when the connection's user changes.
     pub(crate) fn forget(&mut self) {
         self.allowed.clear();
+        self.audited.clear();
+    }
+
+    /// Put a refusal in the audit, once per action and resource for the
+    /// life of the connection, the user and the policy version.
+    fn audit_refusal(
+        &mut self,
+        principal: Option<&str>,
+        action: Action,
+        topic: &str,
+        group: &str,
+        message: &str,
+    ) {
+        let Some(audit) = self.gate.as_ref().and_then(AccessGate::audit) else {
+            return;
+        };
+        if self.audited.len() >= MAX_AUDITED_REFUSALS {
+            return;
+        }
+        let resource = if group == DEFAULT_GROUP {
+            topic.to_string()
+        } else {
+            format!("{topic}/{group}")
+        };
+        if !self.audited.insert((action, resource.clone())) {
+            return;
+        }
+        let actor = principal.unwrap_or("(no user)");
+        audit.refused(actor, "client_refused", resource, message);
+        if self.audited.len() == MAX_AUDITED_REFUSALS {
+            audit.refused(
+                actor,
+                "client_refused",
+                "(more)",
+                format!(
+                    "{MAX_AUDITED_REFUSALS} different refusals recorded for this connection, \
+                     later ones are not listed"
+                ),
+            );
+        }
     }
 
     /// Check a data action on a queue or stream. `group` is the group the
@@ -97,7 +148,11 @@ impl ConnectionAccess {
             return Ok(());
         }
 
-        gate.authorize(principal, action, Some(Resource::group(topic, group)))?;
+        if let Err(message) = gate.authorize(principal, action, Some(Resource::group(topic, group)))
+        {
+            self.audit_refusal(principal, action, topic, group, &message);
+            return Err(message);
+        }
 
         if self.allowed.len() >= MAX_REMEMBERED_TOPICS && !self.allowed.contains_key(topic) {
             self.allowed.clear();

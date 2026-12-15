@@ -2,6 +2,7 @@ pub mod access_store;
 /// Policy model and check function, re-exported so crates that already
 /// depend on the broker name one path for access types.
 pub use fibril_access as access;
+pub mod audit;
 pub mod auth_store;
 pub mod broker;
 pub mod coordination;

@@ -224,6 +224,9 @@ enum AdminCommand {
     Messages(InspectMessagesArgs),
     /// Show queue state and sparse queue activity from the admin API.
     Queues,
+    /// Show the audit: who changed what, and which requests the access
+    /// policy refused. Newest first, from the node's in-memory record.
+    Audit(access::AuditArgs),
     /// Show cluster topology: nodes, queue assignments, and (when an embedded
     /// coordinator is active) consensus state.
     Topology(TopologyArgs),
@@ -707,6 +710,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 },
                 AdminCommand::Messages(args) => print_json(admin.inspect_messages(args).await?)?,
                 AdminCommand::Queues => print_json(admin.queues_debug().await?)?,
+                AdminCommand::Audit(args) => {
+                    let audit: serde_json::Value = admin.get_json("/admin/api/audit", &[]).await?;
+                    access::print_audit(audit, &args)?;
+                }
                 AdminCommand::Topology(args) => {
                     let topology = admin.topology().await?;
                     if args.json {

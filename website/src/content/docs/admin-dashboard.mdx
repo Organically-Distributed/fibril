@@ -113,11 +113,15 @@ sample. These approximate counters grant no permission to reclaim recovery data.
 The existing **Active logs** number and history chart still report message and
 event log file lengths, so they use a different basis from allocated blocks.
 
-The Activity page is the broker's own diary: operator actions (declares,
-deletes, drains, test publishes), attention conditions raised and resolved,
-cluster membership changes, and stream subscribers falling behind into lag
-recovery, newest first with severity-colored entries and a filter. It holds the newest 512 entries in memory and resets on
-restart - the broker log remains the durable trail.
+The Activity page is the broker's own diary: changes made through the admin
+API with the user who made them (declares, deletes, drains, test publishes,
+settings, users and access policy changes), requests the access policy
+refused, attention conditions raised and resolved, cluster membership
+changes, and stream subscribers falling behind into lag recovery, newest
+first with severity-colored entries and filters for text, refused requests
+and entries made by people. It holds the newest 512 entries in memory and
+resets on restart - the broker log remains the durable trail, with every
+entry written under the `fibril::audit` target.
 
 The diagnostics page shows lower-level storage and queue metrics, including
 command-lane depths and timings, command-kind counters, append stats, snapshot

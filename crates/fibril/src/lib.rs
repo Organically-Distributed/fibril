@@ -2284,11 +2284,14 @@ pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilSe
             }
         };
 
+    // One audit log for the node: client connections record refusals into
+    // it and the admin server records changes into it and serves it.
+    let audit = Arc::new(fibril_broker::audit::AuditLog::default());
     let mut connection_settings = ConnectionSettings::new(None)
-        .with_access(fibril_broker::access_store::AccessGate::new(
-            access_store.clone(),
-            user_store.clone(),
-        ))
+        .with_access(
+            fibril_broker::access_store::AccessGate::new(access_store.clone(), user_store.clone())
+                .with_audit(audit.clone()),
+        )
         .with_publisher_cache_idle_timeout_ms(runtime.idle_queue_cleanup.publisher_idle_timeout_ms)
         .with_reconnect_grace_ms(runtime.connection.reconnect_grace_ms)
         .with_resume_session_restart_ttl_ms(runtime.connection.resume_session_restart_ttl_ms)
@@ -2523,7 +2526,10 @@ pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilSe
     let admin = admin
         .with_streams(broker.clone())
         .with_local_storage_settings(local_storage_settings);
-    let admin = admin.with_users(user_admin).with_access(access_admin);
+    let admin = admin
+        .with_users(user_admin)
+        .with_access(access_admin)
+        .with_audit(audit);
     let admin = match &server_tls {
         Some(tls) => {
             let reload_tls = tls.clone();

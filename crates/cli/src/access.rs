@@ -597,6 +597,97 @@ fn user_report(user: &str, effective: &Effective) -> String {
     out
 }
 
+#[derive(Debug, clap::Args)]
+pub struct AuditArgs {
+    /// Only entries by this user. `operator` is the configured admin login.
+    #[arg(long)]
+    actor: Option<String>,
+
+    /// Only requests that were refused.
+    #[arg(long)]
+    refused: bool,
+
+    /// Entries to print.
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+
+    /// Print the entries as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct AuditEntry {
+    at_ms: u64,
+    kind: String,
+    severity: String,
+    subject: String,
+    detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor: Option<String>,
+    #[serde(default = "done")]
+    outcome: String,
+}
+
+fn done() -> String {
+    "done".to_string()
+}
+
+pub fn print_audit(audit: serde_json::Value, args: &AuditArgs) -> anyhow::Result<()> {
+    #[derive(Deserialize)]
+    struct Audit {
+        entries: Vec<AuditEntry>,
+    }
+    let audit: Audit = serde_json::from_value(audit).context("failed to decode the audit")?;
+    let entries: Vec<AuditEntry> = audit
+        .entries
+        .into_iter()
+        .filter(|entry| !args.refused || entry.outcome == "refused")
+        .filter(|entry| {
+            args.actor
+                .as_deref()
+                .is_none_or(|actor| entry.actor.as_deref() == Some(actor))
+        })
+        .take(args.limit)
+        .collect();
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+    } else {
+        print!("{}", audit_table(&entries));
+    }
+    Ok(())
+}
+
+/// One line per entry. Entries the broker derived itself have no actor and
+/// print a dash.
+fn audit_table(entries: &[AuditEntry]) -> String {
+    if entries.is_empty() {
+        return "No matching entries.\n".to_string();
+    }
+    let width = |pick: fn(&AuditEntry) -> usize, least: usize| {
+        entries.iter().map(pick).max().unwrap_or(0).max(least)
+    };
+    let by = width(|e| e.actor.as_deref().map_or(1, str::len), 2);
+    let kind = width(|e| e.kind.len(), 4);
+    let subject = width(|e| e.subject.len(), 7);
+    let mut out = format!(
+        "{:<19}  {:<by$}  {:<7}  {:<kind$}  {:<subject$}  {}\n",
+        "WHEN (UTC)", "BY", "OUTCOME", "KIND", "SUBJECT", "DETAIL"
+    );
+    for entry in entries {
+        out.push_str(&format!(
+            "{:<19}  {:<by$}  {:<7}  {:<kind$}  {:<subject$}  {}\n",
+            utc(entry.at_ms),
+            entry.actor.as_deref().unwrap_or("-"),
+            entry.outcome,
+            entry.kind,
+            entry.subject,
+            entry.detail
+        ));
+    }
+    out
+}
+
 /// One line per version, newest first, the current one marked.
 fn history_table(history: &History) -> String {
     let line = |version: u64, mark: &str, on: bool, change: Option<&Change>| {
@@ -842,6 +933,27 @@ mod tests {
         let off: Effective =
             serde_json::from_str(r#"{ "enabled": false, "access": null }"#).unwrap();
         assert!(user_report("svc", &off).starts_with("No policy is set"));
+    }
+
+    #[test]
+    fn the_audit_table_lines_up_and_marks_entries_without_an_actor() {
+        let entries: Vec<AuditEntry> = serde_json::from_str(
+            r#"[
+                { "at_ms": 1797327000000, "kind": "client_refused", "severity": "warning",
+                  "subject": "orders.new", "detail": "`publish` denied", "actor": "pat",
+                  "outcome": "refused" },
+                { "at_ms": 0, "kind": "node_left", "severity": "warning", "subject": "2",
+                  "detail": "Unreachable" }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            audit_table(&entries),
+            "WHEN (UTC)           BY   OUTCOME  KIND            SUBJECT     DETAIL\n\
+             2026-12-15 09:30:00  pat  refused  client_refused  orders.new  `publish` denied\n\
+             1970-01-01 00:00:00  -    done     node_left       2           Unreachable\n"
+        );
+        assert_eq!(audit_table(&[]), "No matching entries.\n");
     }
 
     #[test]

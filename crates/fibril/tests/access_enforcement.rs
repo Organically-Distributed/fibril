@@ -111,10 +111,13 @@ async fn the_policy_decides_what_each_connection_may_do() {
     publish(&pat, "billing.invoices")
         .await
         .expect("allowed publish");
-    assert_forbidden(
-        publish(&pat, "orders.new").await,
-        "`publish` on `orders.new/default`",
-    );
+    // Refused twice on one connection, to be found once in the audit.
+    for _ in 0..2 {
+        assert_forbidden(
+            publish(&pat, "orders.new").await,
+            "`publish` on `orders.new/default`",
+        );
+    }
     pat.declare_queue(QueueConfig::new("billing.refunds").unwrap())
         .await
         .expect("allowed declare");
@@ -184,6 +187,42 @@ async fn the_policy_decides_what_each_connection_may_do() {
         Ok(SubEvent::Delivery(_)) => {}
         other => panic!("the worker should receive from orders, got {other:?}"),
     }
+
+    // The audit names who was refused what, once per connection, action and
+    // resource, next to the changes made through the admin API.
+    let audit: serde_json::Value = http
+        .get(format!("http://{admin}/admin/api/audit"))
+        .send()
+        .await
+        .expect("get audit")
+        .json()
+        .await
+        .expect("audit json");
+    let entries = audit["entries"].as_array().expect("entries");
+    let found = |kind: &str, actor: &str, subject: &str| {
+        entries
+            .iter()
+            .filter(|entry| {
+                entry["kind"] == kind && entry["actor"] == actor && entry["subject"] == subject
+            })
+            .collect::<Vec<_>>()
+    };
+    let refused = found("client_refused", "pat", "orders.new");
+    assert_eq!(refused.len(), 1, "{entries:#?}");
+    assert_eq!(refused[0]["outcome"], "refused");
+    assert!(
+        refused[0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("`publish`")),
+        "{refused:?}"
+    );
+    assert_eq!(found("client_refused", "pat", "orders.returns").len(), 1);
+    // The worker has two: its `publish`, and its `consume` under the second
+    // policy, where the forced close of the open subscription and the retry
+    // after it count as one.
+    assert_eq!(found("client_refused", "wes", "billing.invoices").len(), 2);
+    assert_eq!(found("user_saved", "operator", "pat").len(), 1);
+    assert_eq!(found("access_changed", "operator", "policy").len(), 2);
 
     // Removing the policy lifts every restriction.
     put_policy(&admin, serde_json::Value::Null).await;

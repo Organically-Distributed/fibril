@@ -285,6 +285,8 @@ impl AccessPolicyManager {
 pub struct AccessGate {
     policy: Arc<AccessPolicyManager>,
     users: Arc<UserStoreManager>,
+    /// Where connections record refused requests. `None` records nothing.
+    audit: Option<Arc<crate::audit::AuditLog>>,
 }
 
 /// Identifies one state of everything a decision depends on. Cached decisions
@@ -309,7 +311,20 @@ impl AccessGeneration {
 
 impl AccessGate {
     pub fn new(policy: Arc<AccessPolicyManager>, users: Arc<UserStoreManager>) -> Self {
-        Self { policy, users }
+        Self {
+            policy,
+            users,
+            audit: None,
+        }
+    }
+
+    pub fn with_audit(mut self, audit: Arc<crate::audit::AuditLog>) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    pub fn audit(&self) -> Option<&Arc<crate::audit::AuditLog>> {
+        self.audit.as_ref()
     }
 
     pub fn generation(&self) -> AccessGeneration {

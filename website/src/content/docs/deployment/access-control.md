@@ -404,6 +404,9 @@ fibrilctl access off --yes
 # Who changed what, and back to an earlier version.
 fibrilctl access history
 fibrilctl access rollback 7
+
+# Who did what on this node, including refused requests.
+fibrilctl admin audit --refused
 ```
 
 An exported TOML file reads like this:
@@ -567,6 +570,55 @@ roles and users, before anything is done.
 The history is part of the policy document, so it is the same on every node
 and survives restarts. A standalone node that joins a cluster starts a new
 history there.
+
+### The audit
+
+The broker keeps a record of who did what, with no configuration:
+
+- **Changes through the admin API**, each under the user who made it, or
+  `operator` for the configured admin login: policy, role and assignment
+  changes, users created or removed, queues and streams declared, deleted or
+  repartitioned, dead letters replayed, settings and dead-letter targets
+  changed, drains, voting member changes, recovery overrides and certificate
+  reloads.
+- **Requests the policy refused on client connections**, with the user, the
+  action, the topic and the rule that decided.
+- **Policy changes that were refused** because they reached past the
+  caller's `access.edit`.
+
+```sh
+fibrilctl admin audit
+fibrilctl admin audit --refused
+fibrilctl admin audit --actor pat --limit 20
+```
+
+```text
+WHEN (UTC)           BY        OUTCOME  KIND            SUBJECT        DETAIL
+2026-12-15 15:32:10  bob       refused  client_refused  payroll.q3     `publish` on `payroll.q3/default` denied, no rule in the user's roles allows it
+2026-12-15 15:31:02  pat       refused  access_changed  role support   role `support`: `**` in rule `view, read: **` is outside the resources the user may administer
+2026-12-15 15:30:41  alice     done     access_changed  user bob       Roles set to orders-writer, support, policy version 11
+2026-12-15 15:29:57  operator  done     queue_deleted   orders.legacy  Queue deleted (2 partitions)
+```
+
+`GET /admin/api/audit` returns the same entries, and the dashboard's
+Activity page lists them with filters for refused requests and for entries
+made by people. Reading the audit needs every action, like the rest of the
+admin API outside the access routes.
+
+A few things to know about it:
+
+- A refusal on a client connection is recorded once per action and topic
+  for as long as the connection, its user and the policy stay the same, and
+  at most 32 different refusals per connection. A client retrying in a loop
+  or probing names cannot push everything else out.
+- Each node records what happened on that node. In a cluster, a client's
+  refusal is in the audit of the node it was connected to.
+- The API and the dashboard serve the newest 512 entries from memory, which
+  a restart clears. Every entry is also written to the broker log under the
+  `fibril::audit` target, with the actor, outcome, kind and subject as
+  fields. Keeping an audit beyond a restart means keeping that log.
+- Data actions that were allowed are not recorded. A publish or a delivery
+  per entry would bury everything else.
 
 ### Who may change the policy
 

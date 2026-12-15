@@ -172,6 +172,16 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   set` and `role remove`, `assign` and `unassign`, `off --yes`, and `check`,
   which exits 0 when the user is allowed and 1 when refused.
 
+- Audit of who did what. Entries in the activity feed now carry the actor
+  and an outcome. Every admin API route that changes something records its
+  caller: access policy, users, queues and streams, repartitioning, dead
+  letters, settings, drains, voting members, recovery overrides and TLS
+  reloads. Requests the access policy refuses on client connections are
+  recorded once per connection, action and resource, and policy changes
+  refused for reaching past a delegated scope are recorded too. Each entry
+  is also logged under the `fibril::audit` target. `fibrilctl admin audit`
+  prints the feed, and the Activity page gained a "By" column and filters.
+
 - Effective access view. `fibrilctl access user NAME` lists everything a
   user may do: administration actions, data actions by resource pattern with
   deny rules applied, and the exact actions on queues named with `--topic`.

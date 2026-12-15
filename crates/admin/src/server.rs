@@ -522,7 +522,7 @@ pub struct AdminServer {
     /// Fan-out hub for the dashboard's live event stream.
     pub events: crate::events::EventBroadcaster,
     /// Bounded control-plane activity feed.
-    pub audit: crate::audit::AuditLog,
+    pub audit: Arc<crate::audit::AuditLog>,
     /// Standing conditions derived across time by the audit watcher (e.g.
     /// stalled replication followers), read by the attention rules.
     pub derived: crate::audit::DerivedConditions,
@@ -603,7 +603,7 @@ impl AdminServer {
             cert_info: None,
             history: crate::history::History::new(),
             events: crate::events::EventBroadcaster::default(),
-            audit: crate::audit::AuditLog::default(),
+            audit: Arc::default(),
             derived: crate::audit::DerivedConditions::default(),
             draining_flag: None,
             liveness: None,
@@ -661,14 +661,23 @@ impl AdminServer {
     /// users who hold every action. A user with less is refused with 403,
     /// so admitting broker users to the admin API never gives one of them
     /// more than their roles allow.
-    pub(crate) async fn authorize(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+    pub(crate) async fn authorize(&self, headers: &HeaderMap) -> Result<AdminCaller, StatusCode> {
         match self.caller(headers).await? {
-            AdminCaller::Operator => Ok(()),
+            AdminCaller::Operator => Ok(AdminCaller::Operator),
             AdminCaller::User(user) => match &self.access {
-                Some(access) if access.is_full_administrator(&user).await => Ok(()),
+                Some(access) if access.is_full_administrator(&user).await => {
+                    Ok(AdminCaller::User(user))
+                }
                 _ => Err(StatusCode::FORBIDDEN),
             },
         }
+    }
+
+    /// Share the audit log with the rest of the broker, so that client
+    /// connections record into the feed this server serves.
+    pub fn with_audit(mut self, audit: Arc<crate::audit::AuditLog>) -> Self {
+        self.audit = audit;
+        self
     }
 
     /// Attach the access policy surface for `/admin/api/access`.
@@ -1057,7 +1066,7 @@ async fn not_found() -> impl IntoResponse {
 }
 
 async fn page_auth(server: &AdminServer, headers: &HeaderMap) -> Result<(), Redirect> {
-    server.authorize(headers).await.map_err(|status| {
+    server.authorize(headers).await.map(|_| ()).map_err(|status| {
         // A signed-in user without every action is sent to the one page
         // open to them. Sending them to the login form would loop, since
         // their credentials are valid.
@@ -2881,7 +2890,9 @@ mod tests {
         assert!(
             entries.iter().any(|entry| entry["kind"] == "queue_declared"
                 && entry["subject"] == "audited"
-                && entry["severity"] == "info"),
+                && entry["severity"] == "info"
+                && entry["actor"] == "operator"
+                && entry["outcome"] == "done"),
             "{entries:?}"
         );
     }

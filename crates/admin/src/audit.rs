@@ -1,10 +1,11 @@
-//! The control-plane activity feed: a bounded in-memory ring of the things
-//! operators and the cluster did to this broker (declares, deletes, drains,
-//! settings changes) plus derived transitions (attention items raised and
-//! resolved, membership changes). In-memory and reset on restart, like the
-//! history samples: the durable trail is the broker log.
+//! The control-plane activity feed: the things operators, users and the
+//! cluster did to this broker (declares, deletes, drains, settings and
+//! policy changes, refused requests) plus derived transitions (attention
+//! items raised and resolved, membership changes). The log itself is
+//! [`fibril_broker::audit`], shared with client connections. This module
+//! serves it and runs the watcher that derives the transitions.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,65 +17,11 @@ use serde::Serialize;
 use crate::routes::check_auth;
 use crate::server::AdminServer;
 
-/// Ring capacity. At a typical operator pace this holds days.
-const CAPACITY: usize = 512;
-
 /// How often the watcher diffs attention items and cluster membership into
 /// feed entries. Coarser than the page tick: these transitions are rare.
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Clone, Serialize)]
-pub struct AuditEntry {
-    pub at_ms: u64,
-    /// Short kind slug, e.g. `queue_declared`, `drain`, `attention_raised`.
-    pub kind: String,
-    /// `info`, `warning`, or `critical` - drives the feed's color.
-    pub severity: String,
-    /// What the entry is about (a topic, a node id, a user name).
-    pub subject: String,
-    /// One plain sentence for the operator.
-    pub detail: String,
-}
-
-/// The bounded feed. Cheap to record into from any route.
-#[derive(Default)]
-pub struct AuditLog {
-    entries: Mutex<VecDeque<AuditEntry>>,
-}
-
-impl AuditLog {
-    pub fn record(
-        &self,
-        kind: &str,
-        severity: &str,
-        subject: impl Into<String>,
-        detail: impl Into<String>,
-    ) {
-        let entry = AuditEntry {
-            at_ms: fibril_util::unix_millis(),
-            kind: kind.to_string(),
-            severity: severity.to_string(),
-            subject: subject.into(),
-            detail: detail.into(),
-        };
-        let mut entries = self.entries.lock().expect("audit ring poisoned");
-        if entries.len() == CAPACITY {
-            entries.pop_front();
-        }
-        entries.push_back(entry);
-    }
-
-    /// Newest first, ready to render.
-    pub fn snapshot(&self) -> Vec<AuditEntry> {
-        self.entries
-            .lock()
-            .expect("audit ring poisoned")
-            .iter()
-            .rev()
-            .cloned()
-            .collect()
-    }
-}
+pub use fibril_broker::audit::{AuditEntry, AuditLog};
 
 #[derive(Serialize)]
 pub struct AuditResponse {
@@ -183,7 +130,10 @@ fn watch_followers(server: &AdminServer, seen: &mut WatchState) {
     let mut next: HashMap<String, FollowerWatch> = HashMap::new();
     let mut stalled = Vec::new();
     for follower in &followers {
-        let topic = follower.get("topic").and_then(|v| v.as_str()).unwrap_or("?");
+        let topic = follower
+            .get("topic")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
         let partition = follower
             .get("partition")
             .and_then(|v| v.as_u64())
@@ -302,10 +252,19 @@ struct FollowerWatch {
 /// The cursor part of a follower worker state. Any change in it counts as
 /// progress, whichever resource kind the worker follows.
 fn follower_cursor(state: &serde_json::Value) -> serde_json::Value {
-    const CURSOR_KEYS: [&str; 4] = ["kind", "next_offset", "message_next_offset", "event_next_offset"];
+    const CURSOR_KEYS: [&str; 4] = [
+        "kind",
+        "next_offset",
+        "message_next_offset",
+        "event_next_offset",
+    ];
     let cursor = CURSOR_KEYS
         .iter()
-        .filter_map(|key| state.get(*key).map(|value| (key.to_string(), value.clone())))
+        .filter_map(|key| {
+            state
+                .get(*key)
+                .map(|value| (key.to_string(), value.clone()))
+        })
         .collect();
     serde_json::Value::Object(cursor)
 }
@@ -375,23 +334,14 @@ mod tests {
 
     #[test]
     fn queue_follower_stall_follows_its_single_cursor() {
-        assert_eq!(queue(7), serde_json::json!({ "kind": "queue", "next_offset": 7 }));
+        assert_eq!(
+            queue(7),
+            serde_json::json!({ "kind": "queue", "next_offset": 7 })
+        );
         let start = advance_follower(None, "pending_retry", queue(7));
         let stuck = advance_follower(Some(&start), "pending_retry", queue(7));
         assert_eq!(stuck.passes, 1);
         let advanced = advance_follower(Some(&stuck), "pending_retry", queue(8));
         assert_eq!(advanced.passes, 0);
-    }
-
-    #[test]
-    fn ring_is_bounded_and_newest_first() {
-        let log = AuditLog::default();
-        for i in 0..(CAPACITY + 10) {
-            log.record("queue_declared", "info", format!("t{i}"), "Declared");
-        }
-        let entries = log.snapshot();
-        assert_eq!(entries.len(), CAPACITY);
-        assert_eq!(entries[0].subject, format!("t{}", CAPACITY + 9));
-        assert_eq!(entries[CAPACITY - 1].subject, "t10");
     }
 }
