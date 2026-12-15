@@ -319,6 +319,29 @@ async fn each_admin_route_asks_for_its_own_action() {
     assert_eq!(me["actions"]["settings.edit"], false);
     assert_eq!(api.get(OPERATOR.0, "/access/me").await.1["operator"], true);
 
+    // An action held on some topics is false in `actions`, which means
+    // everywhere, and true in `somewhere`.
+    let (_, me) = api.get("dana", "/access/me").await;
+    assert_eq!(me["actions"]["declare"], false);
+    assert_eq!(me["somewhere"]["declare"], true);
+    assert_eq!(me["somewhere"]["purge"], false);
+    assert_eq!(me["somewhere"]["users.edit"], false);
+
+    // The same question, asked per topic. A topic that does not exist is
+    // answered like any other, the policy speaks of names.
+    let asked = json!({ "resources": ["orders.eu", "orders.new/workers", "billing.invoices"] });
+    let (status, held) = api.post("dana", "/access/held", asked.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{held}");
+    assert_eq!(held["resources"]["orders.eu"]["delete"], true);
+    assert_eq!(held["resources"]["orders.eu"]["purge"], false);
+    assert_eq!(held["resources"]["orders.new/workers"]["declare"], true);
+    assert_eq!(held["resources"]["billing.invoices"]["view"], false);
+    let (_, held) = api.post("vera", "/access/held", asked.clone()).await;
+    assert_eq!(held["resources"]["orders.eu"]["view"], true);
+    assert_eq!(held["resources"]["orders.eu"]["delete"], false);
+    let (_, held) = api.post(OPERATOR.0, "/access/held", asked).await;
+    assert_eq!(held["resources"]["billing.invoices"]["purge"], true);
+
     // Refused changes are in the audit, refused reads are not.
     let (_, audit) = api.get("alice", "/audit").await;
     let entries = audit["entries"].as_array().expect("entries");

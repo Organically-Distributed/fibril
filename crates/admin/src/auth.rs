@@ -72,6 +72,15 @@ impl CallerAccess {
         };
         Err(format!("`{action}`{target} {decision}"))
     }
+
+    fn somewhere(&self, action: Action) -> bool {
+        let only: Option<Vec<&str>> = self
+            .only_roles
+            .as_ref()
+            .map(|roles| roles.iter().map(String::as_str).collect());
+        self.policy
+            .allowed_somewhere(&self.user, only.as_deref(), action)
+    }
 }
 
 /// An identified caller and what it may do. Every route asks this before
@@ -117,6 +126,17 @@ impl Permit {
 
     pub fn allows(&self, action: Action) -> bool {
         self.check(action, None).is_ok()
+    }
+
+    /// Whether the caller may perform the action on at least one resource.
+    /// The dashboard asks this before offering an operation whose topic is
+    /// typed in later, such as declaring a queue.
+    pub fn allows_somewhere(&self, action: Action) -> bool {
+        match (&self.caller, &self.access) {
+            (AdminCaller::Operator, _) => true,
+            (AdminCaller::User(_), Some(access)) => access.somewhere(action),
+            (AdminCaller::User(_), None) => false,
+        }
     }
 
     /// Decide a data action on a queue or stream. As on a client

@@ -15,6 +15,7 @@
     })();
   </script>
   <script src="/static/js/page-lifecycle.js"></script>
+  <script src="/static/js/permissions.js"></script>
   <style>
     #page-root { transition: opacity 0.12s ease; }
     #page-root.swapping { opacity: 0.35; }
@@ -701,7 +702,7 @@
               <strong>${esc(q.topic)}/${esc(q.partition)}${grp}</strong>
               <span class="quarantine-reason">${esc(q.reason)}</span>
             </div>
-            <button class="quarantine-repair" data-topic="${esc(q.topic)}"
+            <button class="quarantine-repair" data-needs="cluster.manage" data-topic="${esc(q.topic)}"
               data-partition="${esc(q.partition)}" data-group="${esc(q.group || "")}">
               Repair (truncate-to-valid)
             </button>
@@ -726,19 +727,6 @@
       // Layout-owned poller: native timer so boosted navigation does not clear it.
       window.__nativeSetInterval(load, 15000);
     })();
-  </script>
-  <script>
-  // Hide the pages the signed-in caller cannot open. The server refuses
-  // them anyway, this only keeps dead links out of the navigation. With
-  // admin auth off, or for the configured login, everything stays.
-  fetch("/admin/api/access/me").then((r) => (r.ok ? r.json() : null)).then((me) => {
-    if (!me || me.operator) return;
-    window.__fibrilAccess = me;
-    document.querySelectorAll(".nav-link[data-needs]").forEach((link) => {
-      const allowed = link.dataset.needs.split(" ").some((action) => me.actions[action]);
-      if (!allowed) link.hidden = true;
-    });
-  }).catch(() => {});
   </script>
   <script src="/static/js/navigation.js"></script>
 </body>

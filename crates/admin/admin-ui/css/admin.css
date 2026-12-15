@@ -3102,3 +3102,20 @@ html[data-theme="light"][data-flavor="carotene"] {
   overflow-wrap: anywhere;
   user-select: all;
 }
+
+/* Controls the signed-in user holds no permission for. permissions.js marks
+   the permitted ones, so an unmarked control stays out, including one drawn
+   before its answer has arrived. */
+.limited-access [data-needs]:not([data-permitted]),
+.limited-access [data-locks]:not([data-permitted]) button[type="submit"] {
+  display: none !important;
+}
+
+.access-locked-note {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+}

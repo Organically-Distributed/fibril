@@ -6,14 +6,14 @@
   session, new handshakes get the new leaf.</p>
 
 <div class="overview-two">
-  <section class="overview-panel" aria-label="Transport">
+  <section class="overview-panel" aria-label="Transport" data-needs="settings.view">
     <div class="overview-panel-heading">
       <h5>Transport</h5>
     </div>
     <div id="tls-body"></div>
   </section>
 
-  <section class="overview-panel" aria-label="Admin users">
+  <section class="overview-panel" aria-label="Admin users" data-needs="users.edit">
     <div class="overview-panel-heading">
       <h5>Admin users</h5>
       <p>Credentials for this dashboard and the admin API.</p>
@@ -93,7 +93,7 @@ function renderTls(info) {
       <button class="btn btn-sm" id="tls-copy" type="button">Copy</button>
     </div>
     <div class="settings-actions">
-      <button class="btn" id="tls-reload" type="button">Reload certificate from disk</button>
+      <button class="btn" id="tls-reload" type="button" data-needs="settings.edit">Reload certificate from disk</button>
       <span id="tls-message" class="op-message"></span>
     </div>`;
   document.getElementById("tls-copy").addEventListener("click", async () => {

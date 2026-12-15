@@ -2,7 +2,7 @@
 {% block content %}
 <div class="page-head-row">
   <h4 class="metrics-header">Streams</h4>
-  <button class="btn" id="create-toggle" type="button">Declare stream</button>
+  <button class="btn" id="create-toggle" type="button" data-needs="declare">Declare stream</button>
 </div>
 <p class="page-desc">
   Fan-out channels: every consumer sees every record. This lists the stream
@@ -10,7 +10,7 @@
   durability and retention.
 </p>
 
-<div class="queue-create-panel" id="create-panel" hidden>
+<div class="queue-create-panel" id="create-panel" data-needs="declare" hidden>
   <div class="queue-create-fields">
     <input id="create.topic" placeholder="topic" />
     <label>partitions
@@ -208,7 +208,7 @@ function render(bundle) {
               ${(streamRates.get(topic)?.rate ?? 0) > 0.5
                 ? `<span class="chip-group">append ${fmtCompact(Math.round(streamRates.get(topic).rate))}/s</span>` : ""}
               <span class="queue-group-note">${parts.length} partition(s)</span>
-              <button class="btn" type="button" data-test-publish="${escapeHtml(topic)}">Publish test record</button>
+              <button class="btn" type="button" data-needs="publish" data-needs-topic="${escapeHtml(topic)}" data-test-publish="${escapeHtml(topic)}">Publish test record</button>
             </div>
             <table class="table table-compact metric-table queue-table stream-parts-table">
               <tr>

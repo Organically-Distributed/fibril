@@ -771,7 +771,32 @@ decided, as a client connection would hear it.
 | The access routes | See [who may change the policy](#who-may-change-the-policy). Reading the policy, the check and `GET /admin/api/access/me` are open to every signed-in caller |
 
 `GET /admin/api/access/me` answers who the caller is and which actions it
-holds, so a script or a page can leave out what would be refused.
+holds, so a script or a page can leave out what would be refused. It has
+two lists. In `actions`, an entry is true when the action is held with no
+limit, on every topic. In `somewhere`, it is true when the action is held on
+at least one topic, which is the right question before offering to declare
+a queue whose name is typed in later.
+
+For single topics there is `POST /admin/api/access/held`. It takes up to 500
+resources, each written `topic` or `topic/group` as in a rule, and answers
+the data actions held on each:
+
+```json
+{ "resources": ["orders.eu", "payments.cards/settlement"] }
+```
+
+```json
+{
+  "resources": {
+    "orders.eu": { "publish": true, "delete": false, "view": true, "...": false },
+    "payments.cards/settlement": { "publish": false, "view": true, "...": false }
+  }
+}
+```
+
+It is a POST only because the list can be long. It changes nothing, is open
+to every signed-in caller and answers about the caller alone. A name that
+matches no existing topic is answered like any other.
 
 A few things to know:
 
@@ -791,8 +816,21 @@ A few things to know:
 - Changes that were refused are in the audit as `admin_refused`. Refused
   reads are not recorded, since an open dashboard page polls.
 - The dashboard hides the pages a caller cannot open, and a page shows
-  only what its routes give that caller. Buttons for actions the caller
-  lacks are still shown and answer with the refusal.
+  only what its routes give that caller. Controls for actions the caller
+  lacks are left out: the Delete button of a queue the caller may see but
+  not delete, the test publish of a topic without `publish`, the user and
+  token panels without `users.edit`, the cluster operations without
+  `cluster.manage`. A settings form the caller may read but not change is
+  shown with its fields disabled and a line saying which action is
+  missing. On the Access page, a delegated administrator keeps the role
+  and user editors and loses the whole-document save, the rollback and the
+  off switch, which need `access.edit` without resources.
+- Hiding is a convenience and not the check. The routes decide every
+  request, so a hidden control that is called anyway is refused as before.
+  Where the topic is typed in, such as declaring a queue or repartitioning,
+  the control is offered when the action is held on any topic and the
+  attempt is decided by the name entered. The page asks again about every
+  half minute, so a policy change shows without a reload.
 
 ### Rolling it out
 

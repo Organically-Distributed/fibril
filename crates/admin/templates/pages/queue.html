@@ -41,7 +41,7 @@
     </article>
   </section>
 
-  <div class="queue-controls" aria-label="Publish a test message">
+  <div class="queue-controls" id="q-test" aria-label="Publish a test message" data-needs="publish" data-needs-topic="">
     <input id="q-test-text" placeholder="test message text (optional)" />
     <button class="btn" id="q-test-send" type="button">Publish test message</button>
   </div>
@@ -290,6 +290,9 @@ function render(bundle) {
   if (group) inspect.set("group", group);
   document.getElementById("q-inspect").href = `/admin/messages?${inspect}`;
 }
+// The publish permission is asked for this queue, not in general.
+document.getElementById("q-test").dataset.needsTopic = topic;
+document.getElementById("q-test").dataset.needsGroup = group;
 // Publish one operator test message through the broker's real publish path.
 // It lands with a fibril.test header so consumers can recognize it.
 document.getElementById("q-test-send").addEventListener("click", async () => {

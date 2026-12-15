@@ -184,6 +184,15 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   are recorded in the audit as `admin_refused`. Changing the credentials of
   a user who can edit the whole policy needs that same permission.
 
+- The dashboard leaves out the controls a signed-in user cannot use, row by
+  row: Delete on a queue without `delete`, test publish without `publish`,
+  replay without `replay`, user and token panels without `users.edit`,
+  cluster operations without `cluster.manage`. Settings forms a user may
+  read but not change are shown read only. `GET /admin/api/access/me` gains
+  a `somewhere` list, the actions held on at least one topic, and the new
+  `POST /admin/api/access/held` answers the data actions held on each of a
+  list of topics.
+
 - Service tokens. A service logs in as a user with a token in place of a
   password, so no client changes. A token can be limited to some of the
   user's roles and never gives more than the user has, it expires (90 days

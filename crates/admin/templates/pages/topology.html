@@ -54,7 +54,7 @@
 
 <div id="gateway-notice" class="quarantine-banner" role="alert" hidden></div>
 
-<section class="overview-panel" aria-label="Drain this broker">
+<section class="overview-panel" aria-label="Drain this broker" data-needs="cluster.manage">
   <div class="overview-panel-heading">
     <h5>Drain this broker</h5>
     <p>Announces a planned restart to connected clients and, in coordinated
@@ -144,7 +144,7 @@
   </table>
 </section>
 
-<section class="overview-panel" aria-label="Repartition queue">
+<section class="overview-panel" aria-label="Repartition queue" data-needs="declare">
   <div class="overview-panel-heading">
     <h5>Repartition queue</h5>
     <p>Set a partitioned queue's partition count. The controller assigns owners and followers for the new layout.</p>
@@ -160,7 +160,7 @@
   </div>
 </section>
 
-<section class="overview-panel" aria-label="Coordination membership">
+<section class="overview-panel" aria-label="Coordination membership" data-needs="cluster.manage">
   <div class="overview-panel-heading">
     <h5>Coordination membership</h5>
     <p>Add or remove a voting member of the consensus group. Quorum changes affect availability; change one member at a time.</p>

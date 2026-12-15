@@ -453,6 +453,38 @@ impl Policy {
             .filter(move |role| only_roles.is_none_or(|only| only.contains(&role.name.as_ref())))
     }
 
+    /// Whether a user may perform an action on at least some resource: an
+    /// allow rule names it for a pattern that no deny rule covers whole. A
+    /// pattern removed piece by piece by several deny rules still counts,
+    /// so this can answer yes where every single resource would be refused.
+    /// It is meant for deciding whether to offer an operation at all, with
+    /// [`Policy::check`] deciding each attempt.
+    pub fn allowed_somewhere(
+        &self,
+        user: &str,
+        only_roles: Option<&[&str]>,
+        action: Action,
+    ) -> bool {
+        let everything = Pattern::parse("**").expect("`**` is a valid pattern");
+        let rules = |effect: Effect| {
+            self.roles_in_effect(user, only_roles)
+                .flat_map(move |role| role.rules(effect))
+                .filter(move |rule| rule.actions.contains(action))
+        };
+        // A rule without resources applies everywhere.
+        let patterns = |rule: &'_ Rule| -> Vec<Pattern> {
+            if rule.resources.is_empty() {
+                vec![everything.clone()]
+            } else {
+                rule.resources.clone()
+            }
+        };
+        let denied: Vec<Pattern> = rules(Effect::Deny).flat_map(&patterns).collect();
+        rules(Effect::Allow)
+            .flat_map(&patterns)
+            .any(|allowed| !denied.iter().any(|deny| allowed.is_inside(deny)))
+    }
+
     /// Names of the roles assigned to a user.
     pub fn roles_of(&self, user: &str) -> impl Iterator<Item = &str> {
         self.roles_in_effect(user, None)
@@ -919,6 +951,35 @@ mod tests {
             policy.check_role_edit_with_roles("ann", Some(&["reader"]), &inside),
             Err(ScopeRefusal::NotAnEditor)
         ));
+    }
+
+    #[test]
+    fn allowed_somewhere_asks_whether_any_resource_would_do() {
+        let policy = Policy::compile(&document(
+            r#"{
+                "roles": {
+                    "writer": { "allow": ["publish, declare: orders.**"] },
+                    "no-declare": { "deny": ["declare: **"] },
+                    "no-eu": { "deny": ["publish: orders.eu"] }
+                },
+                "users": {
+                    "ann": ["writer", "no-eu"],
+                    "bob": ["writer", "no-declare"]
+                }
+            }"#,
+        ))
+        .expect("compiles");
+        // Held on some topics only, so the plain check refuses it.
+        assert!(!policy.check("ann", Action::Publish, None).is_allowed());
+        assert!(policy.allowed_somewhere("ann", None, Action::Publish));
+        assert!(policy.allowed_somewhere("ann", None, Action::Declare));
+        assert!(!policy.allowed_somewhere("ann", None, Action::Delete));
+        // A deny rule covering the whole allowed pattern leaves nothing.
+        assert!(!policy.allowed_somewhere("bob", None, Action::Declare));
+        assert!(policy.allowed_somewhere("bob", None, Action::Publish));
+        // Only the roles a token carries count.
+        assert!(!policy.allowed_somewhere("ann", Some(&["no-eu"]), Action::Publish));
+        assert!(!policy.allowed_somewhere("nobody", None, Action::Publish));
     }
 
     #[test]

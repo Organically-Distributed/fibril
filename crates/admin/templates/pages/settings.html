@@ -10,7 +10,7 @@
 
   <div id="settings-message" class="settings-message"></div>
 
-  <form id="settings-form">
+  <form id="settings-form" data-locks="settings.edit">
     <input type="hidden" id="version">
 
     <div class="settings-group-heading">
@@ -648,7 +648,7 @@
     </div>
   </section>
 
-  <section class="settings-section" id="users-section" hidden>
+  <section class="settings-section" id="users-section" data-needs="users.edit" hidden>
     <div class="settings-section-heading">
       <h5>Users</h5>
       <p>Broker accounts for client authentication. The built-in fibril/fibril pair works from loopback only, so create a user for remote access. Passwords are stored as argon2 hashes and never shown.</p>
@@ -766,7 +766,7 @@
     </dl>
   </section>
 
-  <form id="local-storage-form" class="settings-form-secondary" hidden>
+  <form id="local-storage-form" class="settings-form-secondary" data-locks="settings.edit" hidden>
     <section class="settings-section">
       <div class="settings-section-heading">
         <h5>Node-local Storage</h5>
@@ -797,7 +797,7 @@
     </section>
   </form>
 
-  <form id="global-dlq-form" class="settings-form-secondary">
+  <form id="global-dlq-form" class="settings-form-secondary" data-locks="settings.edit">
     <input type="hidden" id="global-dlq.version">
 
     <div class="settings-group-heading">
@@ -841,7 +841,7 @@
     </section>
   </form>
 
-  <form id="queue-dlq-form" class="settings-form-secondary">
+  <form id="queue-dlq-form" class="settings-form-secondary" data-needs="declare">
     <section class="settings-section">
       <div class="settings-section-heading">
         <h5>Queue Dead Letter Policy</h5>

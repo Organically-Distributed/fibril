@@ -2,10 +2,10 @@
 {% block content %}
 <div class="page-head-row">
   <h4 class="metrics-header">Queues</h4>
-  <button class="btn" id="create-toggle" type="button">Declare queue</button>
+  <button class="btn" id="create-toggle" type="button" data-needs="declare">Declare queue</button>
 </div>
 
-<div class="queue-create-panel" id="create-panel" hidden>
+<div class="queue-create-panel" id="create-panel" data-needs="declare" hidden>
   <div class="queue-create-fields">
     <input id="create.topic" placeholder="topic" />
     <input id="create.group" placeholder="group (optional)" />
@@ -398,7 +398,7 @@ function render(bundle) {
             <td class="text-right ${subsClass}">${aggSubs}</td>
             <td class="text-right v-dim">—</td>
             <td>${dlqChips(dlqItem?.state)}${bufferedChip}</td>
-            <td class="queue-actions"><a class="queue-messages-link" href="/admin/queue?${new URLSearchParams({ topic, ...(parts[0]?.group ? { group: parts[0].group } : {}) })}">Detail</a> <button type="button" class="queue-delete-btn" ${dataAttrs} data-partitions="${parts.length}">Delete</button></td>
+            <td class="queue-actions"><a class="queue-messages-link" href="/admin/queue?${new URLSearchParams({ topic, ...(parts[0]?.group ? { group: parts[0].group } : {}) })}">Detail</a> <button type="button" class="queue-delete-btn" data-needs="delete" data-needs-topic="${escapeHtml(topic)}" data-needs-group="${escapeHtml(group)}" ${dataAttrs} data-partitions="${parts.length}">Delete</button></td>
           </tr>`;
         const childRows = parts.map(item => {
           return `

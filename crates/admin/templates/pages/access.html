@@ -11,7 +11,7 @@
     <span id="access-editors" class="access-chips"></span>
   </div>
   <p class="queue-group-note" id="access-note" hidden></p>
-  <div class="settings-actions" id="access-start-row" hidden>
+  <div class="settings-actions" id="access-start-row" data-needs="access.edit!" hidden>
     <button class="btn btn-primary" id="access-start" type="button">Start a policy</button>
     <span class="queue-group-note">Fills the document editor below with a
       first policy. Nothing changes until it is saved.</span>
@@ -33,7 +33,7 @@
   </div>
   <p class="queue-group-note" id="roles-note" hidden>No roles yet.</p>
 
-  <div class="access-form" id="role-editor">
+  <div class="access-form" id="role-editor" data-needs="access.edit">
     <div class="access-editor-head">
       <label class="settings-field">
         <span class="settings-label">Role name</span>
@@ -110,7 +110,7 @@
     </div>
     <p class="queue-group-note" id="access-users-note" hidden>No users in the policy.</p>
 
-    <div class="access-form">
+    <div class="access-form" data-needs="access.edit">
       <label class="settings-field">
         <span class="settings-label">User</span>
         <input id="access-user-name" autocomplete="off" spellcheck="false">
@@ -151,7 +151,7 @@
   <div id="eff-result" class="access-eff" hidden></div>
 </section>
 
-<section class="overview-panel" aria-label="Service tokens">
+<section class="overview-panel" aria-label="Service tokens" data-needs="users.edit">
   <div class="overview-panel-heading">
     <h5>Service tokens</h5>
     <p>A token logs a service in as its user, with the token as the password.
@@ -285,10 +285,10 @@
     </div>
     <textarea id="doc-text" class="mono access-doc" rows="16" spellcheck="false"></textarea>
     <div class="settings-actions">
-      <button class="btn btn-primary" id="doc-save" type="button">Save document</button>
+      <button class="btn btn-primary" id="doc-save" type="button" data-needs="access.edit!">Save document</button>
       <button class="btn" id="doc-try" type="button">Check without saving</button>
       <button class="btn" id="doc-reset" type="button">Reload saved</button>
-      <button class="btn btn-warning" id="doc-off" type="button">Turn access control off</button>
+      <button class="btn btn-warning" id="doc-off" type="button" data-needs="access.edit!">Turn access control off</button>
     </div>
     <p id="doc-message" class="op-message"></p>
   </details>
@@ -403,8 +403,8 @@ function renderRoles() {
       <td>${grantsCell(spec)}</td>
       <td>${users.length ? escapeHtml(users.join(", ")) : '<span class="message-muted">none</span>'}</td>
       <td class="text-right access-row-actions">
-        <button class="btn btn-sm role-edit" data-role="${escapeHtml(name)}" type="button">Edit</button>
-        <button class="btn btn-sm btn-warning role-del" data-role="${escapeHtml(name)}" type="button">Delete</button>
+        <button class="btn btn-sm role-edit" data-needs="access.edit" data-role="${escapeHtml(name)}" type="button">Edit</button>
+        <button class="btn btn-sm btn-warning role-del" data-needs="access.edit" data-role="${escapeHtml(name)}" type="button">Delete</button>
       </td>
     </tr>`;
   }).join("");
@@ -435,14 +435,14 @@ function renderUsers() {
       : "";
     const count = tokenCounts.get(name) || 0;
     const tokens = exists && exists.has(name)
-      ? `<button class="btn btn-sm user-tokens" data-user="${escapeHtml(name)}" type="button" title="Service tokens of this user">Tokens${count ? ` (${count})` : ""}</button> `
+      ? `<button class="btn btn-sm user-tokens" data-needs="users.edit" data-user="${escapeHtml(name)}" type="button" title="Service tokens of this user">Tokens${count ? ` (${count})` : ""}</button> `
       : "";
     return `<tr>
       <td class="mono">${escapeHtml(name)}${missing}${service}</td>
       <td>${roles.length ? chips(roles, "chip-plain") : '<span class="chip-bad">no roles</span>'}</td>
       <td class="text-right access-row-actions">
         ${tokens}<button class="btn btn-sm user-access" data-user="${escapeHtml(name)}" type="button" title="List what this user can do">Access</button>
-        <button class="btn btn-sm user-edit" data-user="${escapeHtml(name)}" type="button">Edit</button>
+        <button class="btn btn-sm user-edit" data-needs="access.edit" data-user="${escapeHtml(name)}" type="button">Edit</button>
       </td>
     </tr>`;
   }).join("");
@@ -1094,13 +1094,17 @@ function renderHistory() {
     }
     const actions = cell("", "text-right access-row-actions");
     if (revision) {
+      const undo = button("Roll back", "btn btn-sm btn-warning", () => rollBack(revision));
+      // Rolling back replaces the whole policy, which a delegated
+      // administrator may not do.
+      undo.dataset.needs = "access.edit!";
       actions.append(
         button(historyOpen === version ? "Hide" : "Compare", "btn btn-sm", () => {
           historyOpen = historyOpen === version ? null : version;
           renderHistory();
         }),
         " ",
-        button("Roll back", "btn btn-sm btn-warning", () => rollBack(revision)),
+        undo,
       );
     }
     tr.append(number, cell(fmtWhen(change)), cell(change?.by || "-", "mono"), cell(change?.note || "-"), actions);

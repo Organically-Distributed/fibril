@@ -46,7 +46,7 @@
         </span>
       </label>
 
-      <label class="checkbox-label">
+      <label class="checkbox-label" data-needs="read">
         <input id="message-include-payload" type="checkbox">
         <span>
           <span class="settings-label">Include payload preview</span>
@@ -76,7 +76,7 @@
         <button class="btn btn-primary" type="submit">Load messages</button>
         <button class="btn" type="button" id="message-previous" disabled>Previous page</button>
         <button class="btn" type="button" id="message-next" disabled>Next page</button>
-        <button class="btn btn-warning" type="button" id="message-replay" disabled>Replay selected to source</button>
+        <button class="btn btn-warning" type="button" id="message-replay" data-needs="replay" data-needs-topic="" disabled>Replay selected to source</button>
       </div>
     </form>
   </section>
@@ -257,7 +257,7 @@ function renderPayloadCell(item) {
   // View always works: the modal fetches this message's full payload on
   // demand, so a row is openable whether or not previews were requested.
   const offset = item.state?.offset;
-  const button = `<button class="btn btn-sm message-payload-open" type="button" data-offset="${escapeHtml(offset)}">View</button>`;
+  const button = `<button class="btn btn-sm message-payload-open" type="button" data-needs="read" data-needs-topic="${escapeHtml(replayButton.dataset.needsTopic || "")}" data-needs-group="${escapeHtml(replayButton.dataset.needsGroup || "")}" data-offset="${escapeHtml(offset)}">View</button>`;
   if (!item.payload_base64) {
     return `
       <div class="message-payload-cell">
@@ -340,6 +340,9 @@ async function loadMessages(fromOverride = null) {
   results.innerHTML = "";
   const query = buildQuery(fromOverride);
   if (!confirmLargeInspection(query)) return false;
+  // Replay and payload reading are asked for the queue being inspected.
+  replayButton.dataset.needsTopic = query.get("topic");
+  replayButton.dataset.needsGroup = query.get("group") || "";
   const data = await api(`/admin/api/messages?${query}`);
   if (!pageActive()) return;
   currentFrom = Number(query.get("from") || "0");

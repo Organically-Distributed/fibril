@@ -74,3 +74,4 @@ NODE
 node "$repo_root/crates/admin/tests/settings-form.test.mjs"
 
 node "$repo_root/crates/admin/tests/access-policy.test.mjs"
+node "$repo_root/crates/admin/tests/permissions.test.mjs"

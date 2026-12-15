@@ -425,9 +425,21 @@ per topic, so a listing costs one policy read however many topics it holds.
   Guarding every such path by comparing what two users may do is not
   attempted. The policy itself is guarded: credentials of a holder of
   unscoped `access.edit` need that permission.
-- Not built: the dashboard does not hide single buttons, `purge` and
-  `attention.note` have no route to check, and a replay does not check
-  `publish` on the queue it writes to.
+- The dashboard leaves out controls the caller cannot use. Markup states
+  the need (`data-needs`, with `data-needs-topic` for a data action on one
+  topic, and `data-locks` for a form that stays readable), and one script,
+  `permissions.js`, applies it from `access/me` and `access/held`. The
+  script watches the document, since pages redraw their rows on every
+  update, and marks what is permitted: an unmarked control stays hidden, so
+  a redrawn row never shows a control before its answer is in. Deciding in
+  the browser from the rule text was not done, the server answers with the
+  same check the routes use.
+- `somewhere` in `access/me` is an estimate on the generous side: an
+  allowed pattern counts unless one deny pattern covers it whole. Several
+  deny rules that together remove everything still read as held. The cost
+  is a control that is offered and then refused, never the reverse.
+- Not built: `purge` and `attention.note` have no route to check, and a
+  replay does not check `publish` on the queue it writes to.
 
 ## Implementation order
 

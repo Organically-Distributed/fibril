@@ -1047,6 +1047,10 @@ impl AdminServer {
                 get(routes::access_policy).put(routes::replace_access_policy),
             )
             .route("/admin/api/access/me", get(routes::access_me))
+            .route(
+                "/admin/api/access/held",
+                axum::routing::post(routes::access_held),
+            )
             .route("/admin/api/access/history", get(routes::access_history))
             .route(
                 "/admin/api/access/rollback",

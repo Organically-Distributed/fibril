@@ -2058,13 +2058,73 @@ pub async fn access_me(
         .into_iter()
         .map(|action| (action.as_str().to_string(), permit.allows(action).into()))
         .collect();
+    let somewhere: serde_json::Map<String, serde_json::Value> = Action::ALL
+        .into_iter()
+        .map(|action| {
+            (
+                action.as_str().to_string(),
+                permit.allows_somewhere(action).into(),
+            )
+        })
+        .collect();
     Ok(Json(serde_json::json!({
         "caller": permit.name(),
         "operator": matches!(permit.caller, AdminCaller::Operator),
         // For a data action, true means on every topic. A caller limited to
         // some topics has it false here and is answered per topic.
         "actions": actions,
+        // Whether the action is held on at least one topic. It differs from
+        // `actions` for the data actions and for a delegated `access.edit`.
+        "somewhere": somewhere,
     })))
+}
+
+/// The most resources one `access/held` request may name. A listing page
+/// asks in batches below this.
+const MAX_CHECKED_RESOURCES: usize = 500;
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessHeldRequest {
+    /// Each entry is `topic` or `topic/group`, as in a policy rule.
+    pub resources: Vec<String>,
+}
+
+/// POST /admin/api/access/held: the data actions the caller holds on each
+/// named resource. The dashboard uses it to leave out the controls of a row
+/// the caller may see but not change. It is a POST because the list can be
+/// long, it changes nothing.
+pub async fn access_held(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<AccessHeldRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let permit = server.permit(&headers).await?;
+    if request.resources.len() > MAX_CHECKED_RESOURCES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let resources: serde_json::Map<String, serde_json::Value> = request
+        .resources
+        .into_iter()
+        .map(|resource| {
+            let (topic, group) = match resource.split_once('/') {
+                Some((topic, group)) => (topic, Some(group)),
+                None => (resource.as_str(), None),
+            };
+            let actions: serde_json::Map<String, serde_json::Value> = Action::ALL
+                .into_iter()
+                .filter(|action| action.is_data())
+                .map(|action| {
+                    (
+                        action.as_str().to_string(),
+                        permit.check_topic(action, topic, group).is_ok().into(),
+                    )
+                })
+                .collect();
+            (resource, actions.into())
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "resources": resources })))
 }
 
 pub async fn access_policy(
