@@ -21,8 +21,8 @@ pub use document::{PolicyDocument, RoleSpec, RuleSpec, RuleTable};
 pub use name::{NameError, validate_name};
 pub use pattern::{Pattern, PatternError};
 pub use policy::{
-    Decision, DenyReason, Effect, Location, Policy, PolicyError, PolicyErrorKind, PolicyErrors,
-    Resource, RuleRef, ScopeRefusal,
+    AdministrationAccess, Decision, Denial, DenyReason, EditScope, Effect, EffectiveAccess, Grant,
+    Location, Policy, PolicyError, PolicyErrorKind, PolicyErrors, Resource, RuleRef, ScopeRefusal,
 };
 
 /// Group that data operations use when a client names none.

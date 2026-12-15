@@ -2951,3 +2951,115 @@ html[data-theme="light"][data-flavor="carotene"] {
   margin: 4px 0 0;
   padding-left: 18px;
 }
+
+/* Effective access: one row per pattern or queue, one column per action. */
+.access-row-actions {
+  white-space: nowrap;
+}
+
+.access-eff {
+  margin-top: 12px;
+}
+
+.access-eff h6 {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  margin: 16px 0 6px;
+  text-transform: uppercase;
+}
+
+.access-eff-lead {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 13px;
+  gap: 6px;
+  margin: 0;
+}
+
+.access-eff-admins {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.access-eff-admin {
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 3px 9px;
+}
+
+.access-eff-admin.yes {
+  background: var(--ok-soft);
+  border-color: transparent;
+  color: var(--text);
+}
+
+.access-eff-admin.part {
+  background: var(--warn-soft);
+  border-color: transparent;
+  color: var(--text);
+}
+
+.access-eff-mark {
+  display: inline-block;
+  font-weight: 700;
+  margin-right: 6px;
+}
+
+.access-eff-admin.yes .access-eff-mark,
+.access-eff-cell.yes {
+  color: var(--ok);
+}
+
+.access-eff-admin.part .access-eff-mark,
+.access-eff-cell.part {
+  color: var(--warn);
+}
+
+.access-eff-cell.no {
+  color: var(--bad);
+}
+
+.access-eff-table th.access-eff-col,
+.access-eff-cell {
+  text-align: center;
+  width: 68px;
+}
+
+.access-eff-cell {
+  cursor: default;
+  font-weight: 700;
+}
+
+.access-eff-cell.none {
+  color: var(--line-2);
+}
+
+.access-eff-table td {
+  vertical-align: top;
+}
+
+.access-eff-count,
+.access-eff-from {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.access-eff-count {
+  margin-left: 6px;
+}
+
+.access-eff-except {
+  color: var(--warn);
+  font-size: 12px;
+  margin-top: 2px;
+}
+
+.access-eff-empty td:first-child {
+  opacity: .55;
+}

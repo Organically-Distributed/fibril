@@ -205,3 +205,29 @@ test('a diff says what replacing one version with another does', () => {
   assert.match(access.accessPolicyDiff(now, null)[0], /^Turns access control off/);
   assert.equal(access.accessPolicyDiff(null, then)[0], 'Turns access control on, with 3 roles and 3 users.');
 });
+
+test('an effective access row marks partly and wholly denied actions', () => {
+  const { cells, notes } = access.accessGrantView({
+    pattern: 'billing.**',
+    actions: ['publish', 'consume'],
+    denied: [{ actions: ['purge', 'delete'], pattern: '**', role: 'billing-app' }],
+    except: [
+      { actions: ['consume'], pattern: 'billing.audit', role: 'no-audit' },
+      { actions: ['consume', 'view'], pattern: null, role: 'odd' },
+    ],
+  });
+  assert.equal(cells.publish.state, 'yes');
+  assert.equal(cells.consume.state, 'part');
+  assert.match(cells.consume.why, /billing\.audit.*everywhere/);
+  assert.equal(cells.purge.state, 'no');
+  assert.equal(cells.delete.state, 'no');
+  // An exception for an action the grant does not hold changes nothing.
+  assert.equal(cells.view.state, 'none');
+  assert.equal(cells.read.state, 'none');
+  assert.deepEqual(notes, [
+    'Except consume on billing.audit, denied by role no-audit.',
+    'Except consume and view everywhere, denied by role odd.',
+    'Purge and delete denied on ** by role billing-app.',
+  ]);
+  assert.deepEqual(access.accessGrantView({ pattern: 'a', actions: [] }).notes, []);
+});

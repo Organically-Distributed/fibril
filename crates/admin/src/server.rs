@@ -310,6 +310,47 @@ pub struct AccessCheckResult {
     pub explanation: String,
 }
 
+/// A request for everything one user may do.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessEffectiveRequest {
+    pub user: String,
+    /// Queues to answer for one by one, next to the summary by pattern. The
+    /// caller supplies them because the policy service does not know which
+    /// topics exist.
+    #[serde(default)]
+    pub topics: Vec<AccessTopic>,
+    /// A draft to answer from instead of the stored policy.
+    #[serde(default)]
+    pub policy: Option<fibril_broker::access::PolicyDocument>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessTopic {
+    pub topic: String,
+    /// Absent means the default group.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccessEffectiveResult {
+    /// False while no policy is set. Every user may then do everything and
+    /// `access` is absent.
+    pub enabled: bool,
+    pub access: Option<fibril_broker::access::EffectiveAccess>,
+    /// The data actions allowed on each requested queue, in request order.
+    pub topics: Vec<AccessTopicActions>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccessTopicActions {
+    pub topic: String,
+    pub group: String,
+    pub actions: Vec<&'static str>,
+}
+
 /// Admin-side access policy management. The binary implements this over the
 /// broker policy store (standalone) or the cluster-authoritative document
 /// (cluster).
@@ -365,6 +406,12 @@ pub trait AccessAdmin: Send + Sync + 'static {
         &self,
         request: AccessCheckRequest,
     ) -> Result<AccessCheckResult, AccessPolicyUpdateError>;
+    /// Everything one user may do: administration actions, data actions by
+    /// resource pattern, and the actions allowed on each named queue.
+    async fn effective(
+        &self,
+        request: AccessEffectiveRequest,
+    ) -> Result<AccessEffectiveResult, AccessPolicyUpdateError>;
     /// Whether the credentials belong to a broker user who may use the admin
     /// API. Users are admitted only while a policy is in effect. Without
     /// one there is nothing to limit them, and the admin API stays with the
@@ -943,6 +990,10 @@ impl AdminServer {
             .route(
                 "/admin/api/access/check",
                 axum::routing::post(routes::check_access),
+            )
+            .route(
+                "/admin/api/access/effective",
+                axum::routing::post(routes::effective_access),
             )
             .route(
                 "/admin/api/access/roles/{role}",

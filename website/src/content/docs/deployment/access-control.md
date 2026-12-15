@@ -393,6 +393,10 @@ fibrilctl access unassign bob
 fibrilctl access check bob publish orders.audit.eu
 fibrilctl access check bob publish orders.eu --policy policy.toml
 
+# Everything one user may do, with deny rules applied.
+fibrilctl access user bob
+fibrilctl access user bob --topic orders.eu --topic billing.invoices/payments
+
 # Print the stored policy and version, or remove the policy.
 fibrilctl access show
 fibrilctl access off --yes
@@ -465,6 +469,61 @@ open only to callers who hold every action.
 
 A user whose roles do not cover the rest of the dashboard lands on the Access
 page after signing in, and the other pages send them back to it.
+
+### What a user can do
+
+A check answers one question about one topic. Reviewing a user needs the
+whole picture: every rule in their roles worked out at once.
+
+```sh
+fibrilctl access user bob --topic orders.eu --topic payroll.q3
+```
+
+```text
+bob holds: orders-writer, support
+
+Administration
+  nothing
+
+Topics
+  orders.**  publish, declare
+      except publish, declare on orders.audit.** (role orders-writer)
+  **         view, read
+      except view, read on orders.audit.** (role orders-writer)
+      except view on payroll.** (role support)
+  support.*  consume
+
+Named queues
+  orders.eu/default   publish, declare, view, read
+  payroll.q3/default  read
+```
+
+- **Topics** has one line per pattern that an allow rule names, with the
+  actions that hold there. A deny rule that cuts into the pattern is listed
+  under it as an exception. A deny rule that covers the whole pattern
+  removes the action from the line and is listed as "not ..., denied by".
+- Patterns can overlap. On `orders.eu` above, bob holds the actions of both
+  `orders.**` and `**`.
+- **Named queues** is the exact answer for each `--topic`, written as
+  `TOPIC` or `TOPIC/GROUP`. It comes from the same check that decides a
+  client's request. Here it shows something the rules make easy to miss:
+  the `support` role denies `view` on `payroll.**` but not `read`, so bob
+  can still read payloads there.
+- A delegated administrator is listed with the resources their
+  `access.edit` reaches.
+- `--policy FILE` answers from a policy file instead of the stored policy,
+  and `--json` prints the full answer.
+
+The route behind it is `POST /admin/api/access/effective`. The body names
+the `user`, optionally a list of `topics`, each with a `topic` and an
+optional `group`, and optionally a draft `policy`, as the check route does.
+It is open to everyone who can read the policy.
+
+On the dashboard's Access page, **Access** next to a user opens the same
+answer as a grid with one column per action. Where the caller may list
+queues, every existing queue gets a row, so the view shows what the user can
+reach today. With **Unsaved edits** selected it answers from the edits on
+the page, and it follows the stored policy as it changes.
 
 ### History and rollback
 

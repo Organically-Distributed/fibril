@@ -1701,6 +1701,18 @@ pub async fn check_access(
     })
 }
 
+pub async fn effective_access(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<crate::server::AccessEffectiveRequest>,
+) -> Result<Response, StatusCode> {
+    let (_, access) = access_caller(&server, &headers).await?;
+    Ok(match access.effective(request).await {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(error) => access_error_response(error),
+    })
+}
+
 pub async fn put_access_role(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,

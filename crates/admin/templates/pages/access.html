@@ -127,6 +127,30 @@
     </div>
   </section>
 
+<section class="overview-panel" aria-label="What a user can do">
+  <div class="overview-panel-heading">
+    <h5>What a user can do</h5>
+    <p>Every rule in a user's roles worked out at once, with deny rules
+      already applied.</p>
+  </div>
+  <div class="settings-inline-form">
+    <label class="settings-field">
+      <span class="settings-label">User</span>
+      <input id="eff-user" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="settings-field">
+      <span class="settings-label">Answer from</span>
+      <select id="eff-source">
+        <option value="saved">Saved policy</option>
+        <option value="draft">Unsaved edits</option>
+      </select>
+    </label>
+    <button class="btn btn-primary" id="eff-run" type="button">Show</button>
+  </div>
+  <p class="queue-group-note" id="eff-note"></p>
+  <div id="eff-result" class="access-eff" hidden></div>
+</section>
+
 <section class="overview-panel" aria-label="Check">
   <div class="overview-panel-heading">
     <h5>Check</h5>
@@ -213,6 +237,13 @@ const signedInUser = $("access-root").dataset.caller || "";
 let view = { version: 0, policy: null, root_editors: [] };
 let knownUsers = null;
 let knownTopics = [];
+// Queues as [topic, group] pairs, for the per-queue rows of the effective
+// access view.
+let knownQueues = [];
+// The user whose access is on screen, and the request counter that lets a
+// slow answer for an earlier user be dropped.
+let effShown = null;
+let effSeq = 0;
 // The role being edited, as the parts the editor has controls for.
 let roleModel = accessEmptyModel();
 let policyHistory = { version: 0, change: null, revisions: [] };
@@ -328,11 +359,20 @@ function renderUsers() {
     return `<tr>
       <td class="mono">${escapeHtml(name)}${missing}</td>
       <td>${roles.length ? chips(roles, "chip-plain") : '<span class="chip-bad">no roles</span>'}</td>
-      <td class="text-right"><button class="btn btn-sm user-edit" data-user="${escapeHtml(name)}" type="button">Edit</button></td>
+      <td class="text-right access-row-actions">
+        <button class="btn btn-sm user-access" data-user="${escapeHtml(name)}" type="button" title="List what this user can do">Access</button>
+        <button class="btn btn-sm user-edit" data-user="${escapeHtml(name)}" type="button">Edit</button>
+      </td>
     </tr>`;
   }).join("");
   document.querySelectorAll(".user-edit").forEach((btn) => {
     btn.addEventListener("click", () => loadUser(btn.dataset.user));
+  });
+  document.querySelectorAll(".user-access").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("eff-user").value = btn.dataset.user;
+      showEffective(true);
+    });
   });
 }
 
@@ -811,6 +851,130 @@ function describeDraft() {
       : "Nothing on this page is being edited, so the answer matches the saved policy.";
 }
 
+function effActionHeads() {
+  return ACCESS_DATA_ACTIONS
+    .map((a) => `<th class="access-eff-col" title="${escapeHtml(ACCESS_ACTION_HINTS[a])}">${a}</th>`)
+    .join("");
+}
+
+const EFF_MARKS = { yes: "\u2713", part: "\u2713", no: "\u2715", none: "\u00b7" };
+
+function effCell(state, why) {
+  return `<td class="access-eff-cell ${state}" title="${escapeHtml(why)}">${EFF_MARKS[state]}</td>`;
+}
+
+function renderEffective(user, data, parts) {
+  const box = $("eff-result");
+  box.hidden = false;
+  const name = `<span class="mono">${escapeHtml(user)}</span>`;
+  if (!data.enabled || !data.access) {
+    box.innerHTML = `<p class="access-eff-lead">No policy is set, so ${name} and every other user may do everything.</p>`;
+    return;
+  }
+  const access = data.access;
+  if (!access.roles.length) {
+    box.innerHTML = `<p class="access-eff-lead"><span class="chip-bad">no roles</span> ${name} holds no role, so everything is refused.</p>`;
+    return;
+  }
+  const from = parts.length ? ` <span class="chip-warn" title="Answered from ${escapeHtml(parts.join(", "))}, not from the saved policy.">unsaved edits</span>` : "";
+  const out = [`<p class="access-eff-lead">${name} holds ${chips(access.roles, "chip-plain")}${from}</p>`];
+
+  const scope = access.edit_scope;
+  const admin = access.administration.map((entry) => {
+    const scoped = entry.action === "access.edit" && scope;
+    const state = entry.allowed ? "yes" : scoped ? "part" : "none";
+    const why = scoped
+      ? `Only for roles inside ${scope.patterns.join(", ")}${scope.except?.length ? `, except ${scope.except.join(", ")}` : ""}.`
+      : entry.explanation;
+    return `<span class="access-eff-admin ${state}" title="${escapeHtml(why)}">
+      <span class="access-eff-mark">${EFF_MARKS[state]}</span>${escapeHtml(ACCESS_ADMIN_LABELS[entry.action] || entry.action)}${state === "part" ? " (limited)" : ""}</span>`;
+  });
+  out.push(`<h6>Administration</h6><div class="access-eff-admins">${admin.join("")}</div>`);
+  if (scope) {
+    out.push(`<p class="queue-group-note">May change the policy only for roles inside ${chips(scope.patterns, "chip-plain mono")}${
+      scope.except?.length ? ` except ${chips(scope.except, "chip-bad mono")}` : ""}</p>`);
+  }
+
+  out.push("<h6>Topics, by the rules that grant them</h6>");
+  if (!access.grants.length) {
+    out.push('<p class="queue-group-note">No rule gives this user anything on a topic.</p>');
+  } else {
+    const rows = access.grants.map((grant) => {
+      const { cells, notes } = accessGrantView(grant);
+      const hits = knownTopics.length ? accessMatchingTopics(grant.pattern, knownTopics).length : null;
+      const count = hits === null ? "" : ` <span class="access-eff-count">${hits} topic${hits === 1 ? "" : "s"} now</span>`;
+      const detail = notes.map((n) => `<div class="access-eff-except">${escapeHtml(n)}</div>`).join("");
+      return `<tr>
+        <td><span class="mono">${escapeHtml(grant.pattern)}</span>${count}
+          <div class="access-eff-from">from ${escapeHtml(grant.roles.join(", "))}</div>${detail}</td>
+        ${ACCESS_DATA_ACTIONS.map((a) => effCell(cells[a].state, cells[a].why)).join("")}
+      </tr>`;
+    });
+    out.push(`<div class="queue-table-wrap"><table class="table table-compact metric-table access-eff-table">
+      <thead><tr><th>Pattern</th>${effActionHeads()}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`);
+    if (access.grants.length > 1) {
+      out.push('<p class="queue-group-note">Where two patterns cover the same topic, the user holds the actions of both there.</p>');
+    }
+  }
+
+  if (data.topics?.length) {
+    out.push("<h6>Queues that exist now</h6>");
+    const rows = data.topics.map((entry) => {
+      const group = entry.group === "default" ? "" : `<span class="access-eff-count">/${escapeHtml(entry.group)}</span>`;
+      const cells = ACCESS_DATA_ACTIONS.map((a) => (entry.actions.includes(a)
+        ? effCell("yes", `May ${a} here.`)
+        : effCell("none", `May not ${a} here.`))).join("");
+      return `<tr class="${entry.actions.length ? "" : "access-eff-empty"}">
+        <td><span class="mono">${escapeHtml(entry.topic)}</span>${group}</td>${cells}</tr>`;
+    });
+    out.push(`<div class="queue-table-wrap"><table class="table table-compact metric-table access-eff-table">
+      <thead><tr><th>Queue</th>${effActionHeads()}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`);
+  }
+  box.innerHTML = out.join("");
+}
+
+// `announce` is false for the quiet re-run after the policy changed, which
+// must not scroll the page or replace the view with an error.
+async function showEffective(announce) {
+  if (!pageActive()) return;
+  const user = $("eff-user").value.trim();
+  const note = $("eff-note");
+  if (!user) {
+    if (announce) note.textContent = "Enter a user.";
+    return;
+  }
+  const request = { user, topics: knownQueues.map(([topic, group]) => ({ topic, group })) };
+  let parts = [];
+  if ($("eff-source").value === "draft") {
+    const current = draft();
+    if (current.error) {
+      note.textContent = current.error;
+      return;
+    }
+    parts = current.parts;
+    // The API reads a missing policy as "use the saved one", so a draft
+    // that turns access control off is answered here.
+    if (current.policy === null) {
+      note.textContent = "";
+      effShown = user;
+      renderEffective(user, { enabled: false }, parts);
+      return;
+    }
+    request.policy = current.policy;
+  }
+  const seq = ++effSeq;
+  const result = await send("POST", "/admin/api/access/effective", request);
+  if (!pageActive() || seq !== effSeq) return;
+  if (!result.ok) {
+    if (announce) note.textContent = failureText(result, "Lookup");
+    return;
+  }
+  note.textContent = "";
+  effShown = user;
+  renderEffective(user, result.data, parts);
+  if (announce) $("eff-result").scrollIntoView({ block: "nearest" });
+}
+
 function fmtWhen(change) {
   if (!change?.at_ms) return "-";
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(change.at_ms));
@@ -907,6 +1071,9 @@ function adopt(next) {
   renderRolePicks();
   if (!docDirty) fillDoc();
   describeDraft();
+  // The view on screen follows the policy, so it never shows access that a
+  // save a moment ago took away.
+  if (effShown && effShown === $("eff-user").value.trim()) showEffective(false);
 }
 
 async function refresh() {
@@ -941,6 +1108,11 @@ async function refreshTopics() {
   const data = await api("/admin/api/queues_debug").catch(() => null);
   if (!pageActive() || !data) return;
   const topics = [...new Set((data.queues || []).map((q) => q.topic).filter(Boolean))].sort();
+  const queues = new Map();
+  for (const q of data.queues || []) {
+    if (q.topic) queues.set(`${q.topic}/${q.group || "default"}`, [q.topic, q.group || "default"]);
+  }
+  knownQueues = [...queues.keys()].sort().map((key) => queues.get(key));
   if (topics.join("\n") === knownTopics.join("\n")) return;
   knownTopics = topics;
   // Hints are repainted only while no field is being typed in.
@@ -1178,6 +1350,14 @@ $("access-start").addEventListener("click", () => {
   describeDraft();
 });
 
+$("eff-run").addEventListener("click", () => showEffective(true));
+$("eff-source").addEventListener("change", () => { if (effShown) showEffective(true); });
+attachPicker($("eff-user"), userChoices, () => showEffective(true));
+// Registered after the picker, so an Enter that picks from its list is
+// already marked as handled here.
+$("eff-user").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.defaultPrevented) showEffective(true);
+});
 attachPicker($("check-user"), userChoices, () => {});
 attachPicker($("access-user-name"), userChoices, (name) => loadUser(name));
 attachPicker($("check-topic"), () => knownTopics.map((topic) => ({ group: "Topics", value: topic, note: "" })), () => {});

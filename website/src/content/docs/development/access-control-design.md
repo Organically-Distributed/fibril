@@ -14,6 +14,10 @@ The policy document keeps its own history: each write records its author,
 time and a note, and the last 20 replaced versions stay inside the document,
 so one compare-and-set replaces policy and history together and both
 replicate as one value. A rollback writes an earlier version as a new one.
+The effective access view lists what one user may do: administration
+actions, data actions by resource pattern with deny rules applied, and the
+exact answer for named queues, through `fibrilctl access user`, the admin
+API and the dashboard.
 The other admin routes are not checked action by action yet.
 [Access control](/deployment/access-control/) is the operator guide, with
 examples. The policy is a cluster document. The `seed` and `file` sources
@@ -274,8 +278,15 @@ MCP server.
   answers "denied by role support, rule deny 1 (`view: payroll.**`)". The
   dashboard shows the same next to every user, with a test box for any action
   and topic.
-- **Effective access.** Each user's page lists what they can do, grouped by
+- **Effective access.** Each user's view lists what they can do, grouped by
   topic pattern, so reviewing a role does not require evaluating rules by hand.
+  A pattern from an allow rule is one row. A deny rule that covers the whole
+  pattern removes the action from the row, and one that covers part of it is
+  listed as an exception. Overlapping patterns stay separate rows, since
+  splitting them into disjoint pieces would read worse than the rules. For
+  that reason the summary is a reading aid, and the exact answer for a queue
+  comes from running the check for each action, which the same view does for
+  the queues that exist.
 - **Audit.** Policy, user and token changes are logged with who made them, and
   so are allowed destructive and administrative actions: delete, purge,
   replay, settings changes and cluster actions, each with the actor, the
@@ -349,8 +360,8 @@ action, so admitting users never gives one of them more than their roles.
 4. Admin API and dashboard enforcement, filtered listings, and the policy
    editor with the check box.
 5. Forwarded session checks on both ends.
-6. `fibrilctl access` commands (implemented, see the operator guide) and the
-   effective access view.
+6. `fibrilctl access` commands and the effective access view (both
+   implemented, see the operator guide).
 7. The audit of allowed destructive and administrative actions.
 8. Service tokens.
 

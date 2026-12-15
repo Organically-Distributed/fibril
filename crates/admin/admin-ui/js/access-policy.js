@@ -382,6 +382,38 @@ function accessPolicyDiff(from, to) {
   return lines.length ? lines : ["Nothing: the two versions are the same."];
 }
 
+// One row of the effective access table: a state per data action and the
+// deny rules in words. "part" marks an action that holds on the pattern
+// except where a deny rule cuts into it, so a row never reads as wider than
+// the user's access is.
+function accessGrantView(grant) {
+  const where = (denial) => (denial.pattern ? `on ${denial.pattern}` : "everywhere");
+  const cells = {};
+  for (const action of ACCESS_DATA_ACTIONS) {
+    cells[action] = grant.actions.includes(action)
+      ? { state: "yes", why: `Allowed on ${grant.pattern}.` }
+      : { state: "none", why: "No rule allows it here." };
+  }
+  const notes = [];
+  for (const denial of grant.except || []) {
+    for (const action of denial.actions) {
+      if (cells[action]?.state === "yes" || cells[action]?.state === "part") {
+        const earlier = cells[action].state === "part" ? `${cells[action].why} ` : "";
+        cells[action] = { state: "part", why: `${earlier}Not ${where(denial)}, denied by role ${denial.role}.` };
+      }
+    }
+    notes.push(`Except ${accessJoinWords(denial.actions, "and")} ${where(denial)}, denied by role ${denial.role}.`);
+  }
+  for (const denial of grant.denied || []) {
+    for (const action of denial.actions) {
+      cells[action] = { state: "no", why: `Allowed by a rule, then denied ${where(denial)} by role ${denial.role}.` };
+    }
+    notes.push(`${accessJoinWords(denial.actions, "and")} denied ${where(denial)} by role ${denial.role}.`
+      .replace(/^./, (c) => c.toUpperCase()));
+  }
+  return { cells, notes };
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     ACCESS_DATA_ACTIONS, ACCESS_ADMIN_ACTIONS, ACCESS_TEMPLATES, accessRuleLine, accessRulesText,
@@ -389,6 +421,6 @@ if (typeof module !== "undefined") {
     accessUsersOfRole, accessStarterPolicy, accessIsDataAction,
     accessSplitRule, accessEmptyModel, accessRoleModel, accessModelSpec, accessModelProblems,
     accessPatternProblem, accessMatchingTopics, accessPatternWords, accessRoleSentences,
-    accessTemplateModel, accessPolicyDiff,
+    accessTemplateModel, accessPolicyDiff, accessGrantView,
   };
 }

@@ -1,5 +1,7 @@
 //! The validated policy and the check function.
 
+mod effective;
+
 use std::collections::HashMap;
 use std::fmt;
 
@@ -102,6 +104,8 @@ impl fmt::Display for PolicyErrors {
 }
 
 impl std::error::Error for PolicyErrors {}
+
+pub use effective::{AdministrationAccess, Denial, EditScope, EffectiveAccess, Grant};
 
 /// What a data action is checked against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

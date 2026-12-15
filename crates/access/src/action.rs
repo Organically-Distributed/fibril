@@ -126,6 +126,14 @@ impl ActionSet {
         ActionSet(self.0 & !other.0)
     }
 
+    pub fn intersection(self, other: ActionSet) -> ActionSet {
+        ActionSet(self.0 & other.0)
+    }
+
+    pub fn union(self, other: ActionSet) -> ActionSet {
+        ActionSet(self.0 | other.0)
+    }
+
     pub fn iter(self) -> impl Iterator<Item = Action> {
         Action::ALL
             .into_iter()

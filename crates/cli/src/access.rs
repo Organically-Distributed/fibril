@@ -26,6 +26,9 @@ pub enum AccessCommand {
     Apply(ApplyArgs),
     /// Ask whether a user may do something, and which rule decides.
     Check(CheckArgs),
+    /// List everything a user may do: administration actions, and data
+    /// actions by resource pattern with deny rules applied.
+    User(UserArgs),
     /// Create, replace or remove one role.
     Role {
         #[command(subcommand)]
@@ -44,6 +47,24 @@ pub enum AccessCommand {
     /// Make an earlier version current again. It is stored as a new
     /// version, so a rollback can itself be rolled back.
     Rollback(RollbackArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UserArgs {
+    /// User name.
+    user: String,
+
+    /// Also answer for this queue, as TOPIC or TOPIC/GROUP. Repeatable.
+    #[arg(long)]
+    topic: Vec<String>,
+
+    /// Answer from this policy file instead of the stored policy.
+    #[arg(long)]
+    policy: Option<PathBuf>,
+
+    /// Print the answer as JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -197,6 +218,60 @@ struct History {
 }
 
 #[derive(Debug, Deserialize)]
+struct AdministrationAccess {
+    action: String,
+    allowed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct EditScope {
+    patterns: Vec<String>,
+    #[serde(default)]
+    except: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Denial {
+    actions: Vec<String>,
+    pattern: Option<String>,
+    role: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Grant {
+    pattern: String,
+    actions: Vec<String>,
+    #[serde(default)]
+    denied: Vec<Denial>,
+    #[serde(default)]
+    except: Vec<Denial>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EffectiveAccess {
+    roles: Vec<String>,
+    administration: Vec<AdministrationAccess>,
+    #[serde(default)]
+    edit_scope: Option<EditScope>,
+    grants: Vec<Grant>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TopicActions {
+    topic: String,
+    group: String,
+    actions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Effective {
+    enabled: bool,
+    access: Option<EffectiveAccess>,
+    #[serde(default)]
+    topics: Vec<TopicActions>,
+}
+
+#[derive(Debug, Deserialize)]
 struct CheckResult {
     allowed: bool,
     explanation: String,
@@ -280,6 +355,31 @@ pub async fn run(admin: &AdminClient, command: AccessCommand) -> anyhow::Result<
             let word = if result.allowed { "allowed" } else { "refused" };
             println!("{word}: {}", result.explanation);
             return Ok(if result.allowed { 0 } else { 1 });
+        }
+        AccessCommand::User(args) => {
+            let topics: Vec<serde_json::Value> = args
+                .topic
+                .iter()
+                .map(|entry| match entry.split_once('/') {
+                    Some((topic, group)) => serde_json::json!({ "topic": topic, "group": group }),
+                    None => serde_json::json!({ "topic": entry }),
+                })
+                .collect();
+            let mut request = serde_json::json!({ "user": args.user, "topics": topics });
+            if let Some(path) = args.policy {
+                request["policy"] = serde_json::to_value(read_policy(&path, None)?)?;
+            }
+            let body = admin
+                .access_request(reqwest::Method::POST, "/effective", Some(request))
+                .await?;
+            if args.json {
+                let value: serde_json::Value = serde_json::from_str(&body)?;
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                let effective: Effective =
+                    serde_json::from_str(&body).context("failed to decode the answer")?;
+                print!("{}", user_report(&args.user, &effective));
+            }
         }
         AccessCommand::Role { command } => match command {
             RoleCommand::Set(args) => {
@@ -397,6 +497,104 @@ fn root_editors(body: &str) -> String {
     serde_json::from_str::<Valid>(body)
         .map(|valid| join_or_none(&valid.root_editors))
         .unwrap_or_else(|_| "unknown".to_string())
+}
+
+fn or_nothing(names: &[String]) -> String {
+    if names.is_empty() {
+        "nothing".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// What a user may do, as indented sections. Deny rules that only take
+/// something away print under the grant they act on, so a grant never reads
+/// as wider than it is.
+fn user_report(user: &str, effective: &Effective) -> String {
+    let Some(access) = effective.access.as_ref().filter(|_| effective.enabled) else {
+        return "No policy is set, so every user may do everything.\n".to_string();
+    };
+    if access.roles.is_empty() {
+        return format!("{user} has no roles in the policy and is refused everything.\n");
+    }
+    let mut out = format!("{user} holds: {}\n", access.roles.join(", "));
+
+    let admin: Vec<String> = access
+        .administration
+        .iter()
+        .filter(|entry| entry.allowed)
+        .map(|entry| entry.action.clone())
+        .collect();
+    out.push_str("\nAdministration\n");
+    // A delegated administrator holds no whole action, and "nothing" above
+    // the scope line would contradict it.
+    if !admin.is_empty() || access.edit_scope.is_none() {
+        out.push_str(&format!("  {}\n", or_nothing(&admin)));
+    }
+    if let Some(scope) = &access.edit_scope {
+        out.push_str(&format!(
+            "  access.edit, for roles inside: {}\n",
+            scope.patterns.join(", ")
+        ));
+        if !scope.except.is_empty() {
+            out.push_str(&format!("      except: {}\n", scope.except.join(", ")));
+        }
+    }
+
+    out.push_str("\nTopics\n");
+    if access.grants.is_empty() {
+        out.push_str("  nothing\n");
+    }
+    let width = access
+        .grants
+        .iter()
+        .map(|grant| grant.pattern.len())
+        .max()
+        .unwrap_or(0);
+    let place = |denial: &Denial| match &denial.pattern {
+        Some(pattern) => format!("on {pattern}"),
+        None => "everywhere".to_string(),
+    };
+    for grant in &access.grants {
+        out.push_str(&format!(
+            "  {:<width$}  {}\n",
+            grant.pattern,
+            or_nothing(&grant.actions)
+        ));
+        for denial in &grant.except {
+            out.push_str(&format!(
+                "      except {} {} (role {})\n",
+                denial.actions.join(", "),
+                place(denial),
+                denial.role
+            ));
+        }
+        for denial in &grant.denied {
+            out.push_str(&format!(
+                "      not {}, denied {} by role {}\n",
+                denial.actions.join(", "),
+                place(denial),
+                denial.role
+            ));
+        }
+    }
+
+    if !effective.topics.is_empty() {
+        out.push_str("\nNamed queues\n");
+        let names: Vec<String> = effective
+            .topics
+            .iter()
+            .map(|entry| format!("{}/{}", entry.topic, entry.group))
+            .collect();
+        let width = names.iter().map(String::len).max().unwrap_or(0);
+        for (name, entry) in names.iter().zip(&effective.topics) {
+            out.push_str(&format!(
+                "  {name:<width$}  {}\n",
+                or_nothing(&entry.actions)
+            ));
+        }
+    }
+    out
 }
 
 /// One line per version, newest first, the current one marked.
@@ -595,6 +793,55 @@ mod tests {
         .unwrap();
         assert_eq!(policy.roles["reader"].allow.len(), 2);
         assert_eq!(policy.users["bob"], ["reader"]);
+    }
+
+    #[test]
+    fn the_user_report_puts_deny_rules_under_the_grant_they_act_on() {
+        let effective: Effective = serde_json::from_str(
+            r#"{
+                "enabled": true,
+                "access": {
+                    "roles": ["billing-app", "payments-admin"],
+                    "administration": [
+                        { "action": "settings.view", "allowed": true, "explanation": "" },
+                        { "action": "users.edit", "allowed": false, "explanation": "" }
+                    ],
+                    "edit_scope": { "patterns": ["payments.**"], "except": ["payments.cards.**"] },
+                    "grants": [{
+                        "pattern": "billing.**",
+                        "actions": ["publish", "consume"],
+                        "roles": ["billing-app"],
+                        "denied": [{ "actions": ["purge"], "pattern": "**", "role": "billing-app" }],
+                        "except": [{ "actions": ["consume"], "pattern": "billing.audit", "role": "x" }]
+                    }]
+                },
+                "topics": [{ "topic": "billing.audit", "group": "default", "actions": ["publish"] },
+                           { "topic": "orders", "group": "g", "actions": [] }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            user_report("svc", &effective),
+            "svc holds: billing-app, payments-admin\n\
+             \n\
+             Administration\n\
+             \x20 settings.view\n\
+             \x20 access.edit, for roles inside: payments.**\n\
+             \x20     except: payments.cards.**\n\
+             \n\
+             Topics\n\
+             \x20 billing.**  publish, consume\n\
+             \x20     except consume on billing.audit (role x)\n\
+             \x20     not purge, denied on ** by role billing-app\n\
+             \n\
+             Named queues\n\
+             \x20 billing.audit/default  publish\n\
+             \x20 orders/g               nothing\n"
+        );
+
+        let off: Effective =
+            serde_json::from_str(r#"{ "enabled": false, "access": null }"#).unwrap();
+        assert!(user_report("svc", &off).starts_with("No policy is set"));
     }
 
     #[test]

@@ -285,6 +285,58 @@ async fn policy_edits_are_limited_by_the_callers_access_edit() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "access_policy_lockout");
 
+    // Effective access: the summary by pattern, the delegated scope, and
+    // an exact answer for each queue the caller names.
+    let question = json!({
+        "user": "bob",
+        "topics": [{ "topic": "orders.eu" }, { "topic": "payroll.q3", "group": "audit" }]
+    });
+    let (status, body) = api.post(pat, "/access/effective", question).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["access"]["roles"], json!(["support"]));
+    assert_eq!(body["access"]["grants"][0]["pattern"], "**");
+    assert_eq!(body["access"]["grants"][0]["actions"], json!(["view"]));
+    let admin = body["access"]["administration"]
+        .as_array()
+        .expect("administration");
+    let allowed: Vec<&Value> = admin.iter().filter(|a| a["allowed"] == true).collect();
+    assert_eq!(allowed.len(), 1, "{body}");
+    assert_eq!(allowed[0]["action"], "settings.view");
+    assert_eq!(body["topics"][0]["group"], "default");
+    assert_eq!(body["topics"][0]["actions"], json!(["view"]));
+    assert_eq!(body["topics"][1]["group"], "audit");
+
+    let (_, body) = api
+        .post(alice, "/access/effective", json!({ "user": "pat" }))
+        .await;
+    assert_eq!(
+        body["access"]["edit_scope"]["patterns"],
+        json!(["payments.**"]),
+        "{body}"
+    );
+    assert_eq!(body["access"]["grants"], json!([]));
+
+    // A draft answers in place of the stored policy.
+    let draft = json!({
+        "user": "bob",
+        "topics": [{ "topic": "payroll.q3" }],
+        "policy": {
+            "roles": {
+                "ops": { "allow": ["*"] },
+                "support": { "allow": ["view: **"], "deny": ["view: payroll.**"] }
+            },
+            "users": { "alice": ["ops"], "bob": ["support"] }
+        }
+    });
+    let (status, body) = api.post(alice, "/access/effective", draft).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["topics"][0]["actions"], json!([]));
+    assert_eq!(
+        body["access"]["grants"][0]["except"][0]["pattern"],
+        "payroll.**"
+    );
+
     // Every write is in the history under its author. Anyone admitted may
     // read it, and only the unscoped editor may roll back.
     let (status, history) = api.get(pat, "/access/history").await;

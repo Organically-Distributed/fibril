@@ -172,6 +172,13 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   set` and `role remove`, `assign` and `unassign`, `off --yes`, and `check`,
   which exits 0 when the user is allowed and 1 when refused.
 
+- Effective access view. `fibrilctl access user NAME` lists everything a
+  user may do: administration actions, data actions by resource pattern with
+  deny rules applied, and the exact actions on queues named with `--topic`.
+  `POST /admin/api/access/effective` returns the same, also for a draft
+  policy, and the dashboard's Access page shows it as a grid per user,
+  including a row for every existing queue.
+
 - Access policy history and rollback. Every write records its author, time
   and what it did, and the last 20 replaced versions are kept inside the
   policy document, so the history replicates with it. `GET

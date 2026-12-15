@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use fibril_admin::{
-    AccessAdmin, AccessCheckRequest, AccessCheckResult, AccessPolicyHistory,
-    AccessPolicyUpdateError, AccessPolicyView, AdminCaller,
+    AccessAdmin, AccessCheckRequest, AccessCheckResult, AccessEffectiveRequest,
+    AccessEffectiveResult, AccessPolicyHistory, AccessPolicyUpdateError, AccessPolicyView,
+    AccessTopicActions, AdminCaller,
 };
 use fibril_broker::access::{
     Action, DEFAULT_GROUP, Policy, PolicyDocument, Resource, RoleSpec, ScopeRefusal,
@@ -23,6 +24,10 @@ use fibril_coordination_ganglion::{ClusterAccessPolicyUpdateOutcome, GanglionCoo
 /// Attempts at a read-modify-write of one role or one user's roles before
 /// reporting the conflict to the caller.
 const EDIT_RETRIES: usize = 8;
+
+/// Queues answered in one effective access request. Each costs one check per
+/// data action, so the bound keeps a single request cheap.
+const EFFECTIVE_TOPIC_LIMIT: usize = 5000;
 
 /// The stored policy and the version a write must name.
 pub struct StoredPolicy {
@@ -561,6 +566,45 @@ impl<B: PolicyBackend> AccessAdmin for AccessAdminService<B> {
         Ok(AccessCheckResult {
             allowed: decision.is_allowed(),
             explanation: decision.to_string(),
+        })
+    }
+
+    async fn effective(
+        &self,
+        request: AccessEffectiveRequest,
+    ) -> Result<AccessEffectiveResult, AccessPolicyUpdateError> {
+        if request.topics.len() > EFFECTIVE_TOPIC_LIMIT {
+            return Err(AccessPolicyUpdateError::Invalid(vec![format!(
+                "at most {EFFECTIVE_TOPIC_LIMIT} topics can be answered in one request"
+            )]));
+        }
+        let policy = match &request.policy {
+            Some(draft) => Some(Policy::compile(draft).map_err(invalid)?),
+            None => self.current_policy(),
+        };
+        let Some(policy) = policy else {
+            return Ok(AccessEffectiveResult {
+                enabled: false,
+                access: None,
+                topics: Vec::new(),
+            });
+        };
+        let topics = request
+            .topics
+            .into_iter()
+            .map(|entry| {
+                let group = entry.group.unwrap_or_else(|| DEFAULT_GROUP.to_string());
+                AccessTopicActions {
+                    actions: policy.allowed_actions(&request.user, &entry.topic, &group),
+                    topic: entry.topic,
+                    group,
+                }
+            })
+            .collect();
+        Ok(AccessEffectiveResult {
+            enabled: true,
+            access: Some(policy.effective_access(&request.user)),
+            topics,
         })
     }
 
