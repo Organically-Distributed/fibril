@@ -14,7 +14,9 @@ pub enum AdminCaller {
     /// configuration, so it stays usable whatever the policy says and is the
     /// way back in after a mistake.
     Operator,
-    /// A broker user, limited by the access policy.
+    /// A broker user, limited by the access policy. The value is the
+    /// principal: the user name, or the user with a token id for a caller
+    /// who signed in with a service token.
     User(String),
 }
 

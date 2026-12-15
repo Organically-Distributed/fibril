@@ -18,7 +18,9 @@ use fibril_broker::access::{
 use fibril_broker::access_store::{
     AccessPolicyManager, AccessStoreError, PolicyChange, PolicyRevision,
 };
-use fibril_broker::auth_store::UserStoreManager;
+use fibril_broker::auth_store::{
+    TOKEN_PREFIX, TokenStanding, UserStoreManager, split_principal, token_principal,
+};
 use fibril_coordination_ganglion::{ClusterAccessPolicyUpdateOutcome, GanglionCoordination};
 
 /// Attempts at a read-modify-write of one role or one user's roles before
@@ -227,27 +229,67 @@ fn author(caller: &AdminCaller) -> &str {
     }
 }
 
-/// Whether a caller may create, change, remove or assign a role. The
-/// operator may always. A user is decided by the policy in effect.
-fn may_edit_role(
-    caller: &AdminCaller,
-    policy: &Policy,
-    role: &str,
-    spec: &RoleSpec,
-) -> Result<(), AccessPolicyUpdateError> {
-    match caller {
-        AdminCaller::Operator => Ok(()),
-        AdminCaller::User(user) => {
-            policy
-                .check_role_edit(user, spec)
-                .map_err(|refusal: ScopeRefusal| {
-                    AccessPolicyUpdateError::Forbidden(format!("role `{role}`: {refusal}"))
-                })
-        }
+/// Who a signed-in principal acts as: the user, and the roles a service
+/// token limits it to.
+struct Acting<'a> {
+    user: &'a str,
+    token_roles: Option<Vec<String>>,
+}
+
+impl Acting<'_> {
+    fn only_roles(&self) -> Option<Vec<&str>> {
+        self.token_roles
+            .as_ref()
+            .map(|roles| roles.iter().map(String::as_str).collect())
+    }
+
+    fn check(&self, policy: &Policy, action: Action) -> bool {
+        policy
+            .check_with_roles(self.user, self.only_roles().as_deref(), action, None)
+            .is_allowed()
     }
 }
 
 impl<B: PolicyBackend> AccessAdminService<B> {
+    /// Resolve a principal. `None` for a token that was revoked or has
+    /// expired, which then holds nothing.
+    fn acting<'a>(&self, principal: &'a str) -> Option<Acting<'a>> {
+        let (user, token) = split_principal(principal);
+        let token_roles = match token {
+            None => None,
+            Some(id) => match self.users.token_standing(user, id) {
+                TokenStanding::Active { roles, .. } => roles,
+                TokenStanding::Expired | TokenStanding::Gone => return None,
+            },
+        };
+        Some(Acting { user, token_roles })
+    }
+
+    /// Whether a caller may create, change, remove or assign a role. The
+    /// operator may always. A user is decided by the policy in effect, and
+    /// a token by the roles it carries.
+    fn may_edit_role(
+        &self,
+        caller: &AdminCaller,
+        policy: &Policy,
+        role: &str,
+        spec: &RoleSpec,
+    ) -> Result<(), AccessPolicyUpdateError> {
+        let AdminCaller::User(principal) = caller else {
+            return Ok(());
+        };
+        let Some(acting) = self.acting(principal) else {
+            return Err(AccessPolicyUpdateError::Forbidden(
+                "the token this request signed in with is no longer valid".to_string(),
+            ));
+        };
+        policy
+            .check_role_edit_with_roles(acting.user, acting.only_roles().as_deref(), spec)
+            .map_err(|refusal: ScopeRefusal| {
+                AccessPolicyUpdateError::Forbidden(format!("role `{role}`: {refusal}"))
+            })
+    }
+
     fn stored(&self) -> Result<StoredPolicy, AccessPolicyUpdateError> {
         self.backend.read().map_err(AccessPolicyUpdateError::Failed)
     }
@@ -281,8 +323,9 @@ impl<B: PolicyBackend> AccessAdminService<B> {
             .map(String::from)
             .collect();
         let existing = self.users.snapshot();
-        // A service user does not count: it has no password, and a token
-        // does not sign in to the admin API, so it could not edit anything.
+        // A service user does not count. It signs in with tokens only, and
+        // every token expires, so a policy resting on one would lock itself
+        // out in time.
         let can_sign_in = |editor: &String| {
             existing
                 .document
@@ -329,9 +372,10 @@ impl<B: PolicyBackend> AccessAdminService<B> {
         let AdminCaller::User(user) = caller else {
             return Ok(());
         };
-        let root = self
-            .current_policy()
-            .is_some_and(|current| current.check(user, Action::AccessEdit, None).is_allowed());
+        let root = self.current_policy().is_some_and(|current| {
+            self.acting(user)
+                .is_some_and(|acting| acting.check(&current, Action::AccessEdit))
+        });
         if root {
             Ok(())
         } else {
@@ -468,9 +512,9 @@ impl<B: PolicyBackend> AccessAdmin for AccessAdminService<B> {
             // caller's scope. Checking only the new one would let a
             // delegated administrator overwrite a role that reaches outside.
             if let Some(existing) = document.roles.get(role) {
-                may_edit_role(caller, policy, role, existing)?;
+                self.may_edit_role(caller, policy, role, existing)?;
             }
-            may_edit_role(caller, policy, role, &spec)?;
+            self.may_edit_role(caller, policy, role, &spec)?;
             document.roles.insert(role.to_string(), spec.clone());
             Ok(())
         })
@@ -491,7 +535,7 @@ impl<B: PolicyBackend> AccessAdmin for AccessAdminService<B> {
                         "role `{role}` is not defined"
                     )));
                 };
-                may_edit_role(caller, policy, role, existing)?;
+                self.may_edit_role(caller, policy, role, existing)?;
                 document.roles.remove(role);
                 Ok(())
             },
@@ -523,7 +567,7 @@ impl<B: PolicyBackend> AccessAdmin for AccessAdminService<B> {
                 // An undefined role is reported by validation with its
                 // location, so it is skipped here.
                 if let Some(spec) = document.roles.get(role) {
-                    may_edit_role(caller, policy, role, spec)?;
+                    self.may_edit_role(caller, policy, role, spec)?;
                 }
             }
             if roles.is_empty() {
@@ -613,15 +657,39 @@ impl<B: PolicyBackend> AccessAdmin for AccessAdminService<B> {
         })
     }
 
-    async fn authenticate_user(&self, username: &str, password: &str) -> bool {
-        self.current_policy().is_some() && self.users.verify(username, password).await
+    async fn authenticate_user(&self, username: &str, password: &str) -> Option<String> {
+        self.current_policy()?;
+        // As on a client connection: a token is tried first, and one that
+        // does not verify falls through to the password check.
+        if password.starts_with(TOKEN_PREFIX)
+            && let Ok(token_id) = self.users.verify_token(username, password)
+        {
+            return Some(token_principal(username, &token_id));
+        }
+        self.users
+            .verify(username, password)
+            .await
+            .then(|| username.to_string())
     }
 
-    async fn is_full_administrator(&self, user: &str) -> bool {
+    async fn still_valid(&self, principal: &str) -> bool {
+        self.acting(principal).is_some_and(|acting| {
+            self.users
+                .snapshot()
+                .document
+                .users
+                .contains_key(acting.user)
+        })
+    }
+
+    async fn is_full_administrator(&self, principal: &str) -> bool {
+        let Some(acting) = self.acting(principal) else {
+            return false;
+        };
         self.current_policy().is_some_and(|policy| {
             Action::ALL
                 .into_iter()
-                .all(|action| policy.check(user, action, None).is_allowed())
+                .all(|action| acting.check(&policy, action))
         })
     }
 }

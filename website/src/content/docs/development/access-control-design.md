@@ -20,8 +20,9 @@ The effective access view lists what one user may do: administration
 actions, data actions by resource pattern with deny rules applied, and the
 exact answer for named queues, through `fibrilctl access user`, the admin
 API and the dashboard.
-Service tokens exist for client connections: created, listed and revoked
-through the admin API, `fibrilctl user token` and the dashboard.
+Service tokens exist for client connections and for the admin API: created,
+listed and revoked through the admin API, `fibrilctl user token` and the
+dashboard.
 The other admin routes are not checked action by action yet.
 [Access control](/deployment/access-control/) is the operator guide, with
 examples. The policy is a cluster document. The `seed` and `file` sources
@@ -357,9 +358,17 @@ As built:
   replicated document would turn every login into a cluster write.
 - A service user is a user record with an empty password hash, which no
   password matches.
-- Not built: tokens are not accepted by the admin API, which would need
-  every admin check to count only the token's roles. Last-used times are
-  not gathered across nodes.
+- The admin API accepts a token wherever it accepts a user's password. The
+  caller is then known by the same combined principal, and every admin
+  check resolves it to the user and the token's roles: holding every
+  action, unscoped `access.edit`, and the delegated scope of a role edit.
+  A token that is gone resolves to nothing and is refused. Basic auth is
+  verified on each request. A dashboard session is checked on each request
+  as well, so it ends with its token or its user.
+- The lockout guard does not count service users as editors. They sign in
+  with tokens only, every token expires, and a policy resting on one would
+  lock itself out in time.
+- Not built: last-used times are not gathered across nodes.
 
 ## Storage
 
@@ -411,7 +420,7 @@ action, so admitting users never gives one of them more than their roles.
    implemented, see the operator guide).
 7. The audit of allowed destructive and administrative actions
    (implemented for the admin API and for refusals on client connections).
-8. Service tokens (implemented for client connections).
+8. Service tokens (implemented).
 
 ## Test plan
 

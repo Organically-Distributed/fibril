@@ -182,7 +182,11 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   and `fibrilctl user token create/list/revoke`, a Service tokens panel on
   the dashboard's Access page, and `/admin/api/users/{user}/tokens`. Token
   changes and refusals appear in the audit, the latter under the user and
-  the token id. Tokens are not accepted by the admin API.
+  the token id. A token also signs in to the admin API, `fibrilctl` and the
+  dashboard in place of its user's password and counts only its own roles
+  there, so a pipeline can apply the policy without a person's password. A
+  dashboard session now ends when its user is removed or its token is
+  revoked or expires.
 
 - Audit of who did what. Entries in the activity feed now carry the actor
   and an outcome. Every admin API route that changes something records its

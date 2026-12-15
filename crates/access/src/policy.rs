@@ -482,12 +482,27 @@ impl Policy {
     /// the old and the new definition, since otherwise a delegated
     /// administrator could rewrite a role that reaches outside their scope.
     pub fn check_role_edit(&self, editor: &str, role: &RoleSpec) -> Result<(), ScopeRefusal> {
-        if self.check(editor, Action::AccessEdit, None).is_allowed() {
+        self.check_role_edit_with_roles(editor, None, role)
+    }
+
+    /// As [`Policy::check_role_edit`], considering only the editor's roles
+    /// that are also in `only_roles`, for an editor signed in with a
+    /// service token.
+    pub fn check_role_edit_with_roles(
+        &self,
+        editor: &str,
+        only_roles: Option<&[&str]>,
+        role: &RoleSpec,
+    ) -> Result<(), ScopeRefusal> {
+        if self
+            .check_with_roles(editor, only_roles, Action::AccessEdit, None)
+            .is_allowed()
+        {
             return Ok(());
         }
 
         let scopes = |effect: Effect| {
-            self.roles_in_effect(editor, None)
+            self.roles_in_effect(editor, only_roles)
                 .flat_map(move |role| role.rules(effect))
                 .filter(|rule| rule.actions.contains(Action::AccessEdit))
         };
@@ -864,6 +879,46 @@ mod tests {
         let original = document(EXAMPLE);
         let encoded = serde_json::to_string(&original).expect("encodes");
         assert_eq!(document(&encoded), original);
+    }
+
+    #[test]
+    fn a_role_edit_counts_only_the_roles_a_token_carries() {
+        let policy = Policy::compile(&document(
+            r#"{
+                "roles": {
+                    "ops": { "allow": ["*"] },
+                    "payments-admin": { "allow": ["access.edit: payments.**"] },
+                    "reader": { "allow": ["consume: **"] }
+                },
+                "users": { "ann": ["ops", "payments-admin", "reader"] }
+            }"#,
+        ))
+        .expect("compiles");
+        let inside = RoleSpec {
+            allow: vec!["publish: payments.eu".into()],
+            deny: Vec::new(),
+        };
+        let outside = RoleSpec {
+            allow: vec!["publish: orders.eu".into()],
+            deny: Vec::new(),
+        };
+        assert!(policy.check_role_edit("ann", &outside).is_ok());
+        // Limited to the delegated role, the scope applies.
+        let scoped = Some(&["payments-admin"][..]);
+        assert!(
+            policy
+                .check_role_edit_with_roles("ann", scoped, &inside)
+                .is_ok()
+        );
+        assert!(matches!(
+            policy.check_role_edit_with_roles("ann", scoped, &outside),
+            Err(ScopeRefusal::OutsideScope { .. })
+        ));
+        // Limited to a role without `access.edit`, nothing is editable.
+        assert!(matches!(
+            policy.check_role_edit_with_roles("ann", Some(&["reader"]), &inside),
+            Err(ScopeRefusal::NotAnEditor)
+        ));
     }
 
     #[test]

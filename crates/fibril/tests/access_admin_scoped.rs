@@ -403,6 +403,138 @@ async fn policy_edits_are_limited_by_the_callers_access_edit() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
+    // A service token signs in like a password and is held to its roles.
+    let version = api.get(alice, "/access").await.1["version"].clone();
+    let mut with_tokens = policy();
+    with_tokens["users"]["alice"] = json!(["ops", "payments-admin"]);
+    let (status, body) = api
+        .put(
+            alice,
+            "/access",
+            json!({ "expected_version": version, "policy": with_tokens }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mint = |by: (&'static str, &'static str), body: Value| {
+        let api = &api;
+        async move {
+            let (status, created) = api.post(by, "/users/alice/tokens", body).await;
+            assert_eq!(status, StatusCode::OK, "{created}");
+            (
+                created["id"].as_str().expect("id").to_string(),
+                created["token"].as_str().expect("token").to_string(),
+            )
+        }
+    };
+    // A full administrator makes tokens with their own login too.
+    let (full_id, full) = mint(alice, json!({ "label": "automation" })).await;
+    let (scoped_id, scoped) = mint(OPERATOR, json!({ "roles": ["payments-admin"] })).await;
+    let (_, brief) = mint(OPERATOR, json!({ "expires_in_secs": 2 })).await;
+    let full = ("alice", full.as_str());
+    let scoped = ("alice", scoped.as_str());
+
+    // The token belongs to alice alone.
+    assert_eq!(
+        api.get(("bob", full.1), "/access").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // With every role of a full administrator, everything is open, and the
+    // change is recorded under the user and the token.
+    assert_eq!(api.get(full, "/users").await.0, StatusCode::OK);
+    let (status, body) = api
+        .put(
+            full,
+            "/access/roles/orders-reader",
+            json!({ "allow": ["consume: orders.**"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, history) = api.get(alice, "/access/history").await;
+    assert_eq!(
+        history["change"]["by"],
+        format!("alice token:{full_id}"),
+        "{history}"
+    );
+
+    // Limited to the delegated role, the same user is a delegated
+    // administrator and nothing more.
+    assert_eq!(api.get(scoped, "/access").await.0, StatusCode::OK);
+    assert_eq!(api.get(scoped, "/users").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(api.get(scoped, "/audit").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        api.post(scoped, "/users/alice/tokens", json!({})).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, body) = api
+        .put(
+            scoped,
+            "/access/roles/payments-reader",
+            json!({ "allow": ["consume: payments.**"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = api
+        .put(
+            scoped,
+            "/access/roles/orders-reader",
+            json!({ "allow": ["consume: orders.**", "publish: orders.**"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let version = api.get(alice, "/access").await.1["version"].clone();
+    let (status, body) = api
+        .put(
+            scoped,
+            "/access",
+            json!({ "expected_version": version, "policy": null }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // A dashboard session opened with a token ends when the token does.
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let login = no_redirect
+        .post(format!("http://{}/login", server.admin_addr))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("username=alice&password={}", scoped.1))
+        .send()
+        .await
+        .expect("login");
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .expect("cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_string();
+    let with_session = || {
+        no_redirect
+            .get(format!("{}/access", api.base))
+            .header("cookie", &cookie)
+            .send()
+    };
+    assert_eq!(with_session().await.expect("get").status(), StatusCode::OK);
+
+    let (status, body) = api
+        .delete(alice, &format!("/users/alice/tokens/{scoped_id}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(api.get(scoped, "/access").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        with_session().await.expect("get").status(),
+        StatusCode::UNAUTHORIZED
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(
+        api.get(("alice", brief.as_str()), "/access").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(api.get(full, "/access").await.0, StatusCode::OK);
+
     // Removing the policy ends the users' admission, and the configured
     // login still works.
     let version = api.get(alice, "/access").await.1["version"].clone();

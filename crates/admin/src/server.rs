@@ -448,13 +448,19 @@ pub trait AccessAdmin: Send + Sync + 'static {
         &self,
         request: AccessEffectiveRequest,
     ) -> Result<AccessEffectiveResult, AccessPolicyUpdateError>;
-    /// Whether the credentials belong to a broker user who may use the admin
-    /// API. Users are admitted only while a policy is in effect. Without
-    /// one there is nothing to limit them, and the admin API stays with the
-    /// configured admin login as before.
-    async fn authenticate_user(&self, username: &str, password: &str) -> bool;
-    /// Whether the user holds every action without a resource limit.
-    async fn is_full_administrator(&self, user: &str) -> bool;
+    /// The principal the credentials sign in as, when they belong to a
+    /// broker user who may use the admin API: the user name for a password,
+    /// and the user with the token id for a service token. Users are
+    /// admitted only while a policy is in effect. Without one there is
+    /// nothing to limit them, and the admin API stays with the configured
+    /// admin login as before.
+    async fn authenticate_user(&self, username: &str, password: &str) -> Option<String>;
+    /// Whether a principal that signed in earlier still stands: its user
+    /// exists, and its token, if it used one, is neither revoked nor
+    /// expired. Asked on each request of a dashboard session.
+    async fn still_valid(&self, principal: &str) -> bool;
+    /// Whether the principal holds every action without a resource limit.
+    async fn is_full_administrator(&self, principal: &str) -> bool;
 }
 
 pub struct AdminConfig {
@@ -670,9 +676,17 @@ impl AdminServer {
                 .await
                 .ok_or(StatusCode::UNAUTHORIZED);
         }
-        session_cookie(headers)
-            .and_then(|token| self.sessions.get(token))
-            .ok_or(StatusCode::UNAUTHORIZED)
+        let session = session_cookie(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+        let caller = self.sessions.get(session).ok_or(StatusCode::UNAUTHORIZED)?;
+        // A session outlives the login that opened it, so a removed user or
+        // a revoked or expired token ends it here.
+        if let (AdminCaller::User(principal), Some(access)) = (&caller, &self.access)
+            && !access.still_valid(principal).await
+        {
+            self.sessions.remove(session);
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(caller)
     }
 
     /// Who the credentials are: the configured admin login, a broker user
@@ -684,12 +698,12 @@ impl AdminServer {
         if verify_operator(auth, username, password).await {
             return Some(AdminCaller::Operator);
         }
-        match &self.access {
-            Some(access) if access.authenticate_user(username, password).await => {
-                Some(AdminCaller::User(username.to_string()))
-            }
-            _ => None,
-        }
+        let principal = self
+            .access
+            .as_ref()?
+            .authenticate_user(username, password)
+            .await?;
+        Some(AdminCaller::User(principal))
     }
 
     /// Admit a request to a route that the access policy does not cover

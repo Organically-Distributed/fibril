@@ -18,7 +18,7 @@ reasoning and the parts still to come.
 | Requests forwarded through a public broker | Checked as the client's user, by the public broker and again by the owner |
 | `view`, `read`, `delete`, `purge`, `replay` and the administration actions | Accepted in a policy, not enforced yet |
 | Changing the policy through the admin API | Enforced: `access.edit`, including delegated administration |
-| Service tokens on client connections | Enforced: the token's roles, its expiry and revocation |
+| Service tokens, on client connections and the admin API | Enforced: the token's roles, its expiry and revocation |
 | The rest of the admin API and the dashboard | Open to the configured admin login and to users who hold every action. Other users are refused |
 
 Two more limits apply for now. A publish or subscribe that creates a queue on
@@ -412,6 +412,9 @@ fibrilctl admin audit --refused
 # A service user and a token for it.
 fibrilctl user add billing-svc --service
 fibrilctl user token create billing-svc --label "invoice writer" --role producer
+
+# A token as the caller, for a pipeline.
+fibrilctl --username deploy-svc --password "$FIBRIL_TOKEN" access apply policy.toml
 ```
 
 An exported TOML file reads like this:
@@ -709,8 +712,15 @@ A few things to know:
   the access routes.
 - Tokens work with or without a policy. Without one, a valid token may do
   everything, as every user may, and can still expire or be revoked.
-- A token does not sign in to the admin API or the dashboard. Those take
-  the configured login or a user's password.
+- A token also signs in to the admin API, `fibrilctl` and the dashboard,
+  as its user's password does, and counts only the roles it carries there
+  too. A pipeline can apply the policy with a token limited to a role that
+  holds `access.edit`, and that token cannot manage users or read the audit
+  unless its roles cover every action. Changes it makes are recorded under
+  the user and the token id. Like users, tokens are admitted to the admin
+  API only while a policy is in effect.
+- A dashboard session opened with a token ends when the token is revoked or
+  expires.
 - A user holds at most 32 tokens. Expired ones are cleared when the next is
   created.
 - The last-used time is the last login with the token on the node that
@@ -728,8 +738,9 @@ A few things to know:
 | A user holding `access.edit` on some resources | Create, change, delete and assign roles that stay inside those resources and hold only data actions |
 | Any other user | Read the policy and use the check, nothing else |
 
-Broker users sign in to the admin API with their own name and password, as
-basic auth or on the dashboard login page. They are admitted only while a
+Broker users sign in to the admin API with their own name and password, or
+a [service token](#service-tokens) in place of the password, as basic auth
+or on the dashboard login page. They are admitted only while a
 policy is in effect. Without one there is nothing to limit them, so the admin
 API stays with the configured login.
 
@@ -743,8 +754,8 @@ to users who hold every action, and anyone else gets a 403.
 ### Rolling it out
 
 1. Create the users first, including the one who will administer the policy.
-   The lockout guard only counts users that exist and have a password, since
-   a service user cannot sign in to change the policy.
+   The lockout guard only counts users that exist and have a password. A
+   service user signs in with tokens only, and every token expires.
 2. Write a policy that gives every current user a role. A user left out can
    connect but is refused everything.
 3. Watch for refusals in client logs and tighten from there.
