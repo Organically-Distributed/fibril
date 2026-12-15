@@ -169,7 +169,11 @@ pub async fn run_sampler_once(server: &AdminServer) {
     let broker = server.metrics.broker().snapshot();
     let connections = server.metrics.connections();
     let sys = server.metrics.system().snapshot();
-    let disk_used = server.storage.estimate_disk_used().await.unwrap_or_default();
+    let disk_used = server
+        .storage
+        .estimate_disk_used()
+        .await
+        .unwrap_or_default();
     let at = now_unix();
 
     let mut backlog = 0u64;
@@ -235,7 +239,12 @@ pub async fn history(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Json<HistoryResponse>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(
+        &server,
+        &headers,
+        fibril_broker::access::Action::ClusterView,
+    )
+    .await?;
     Ok(Json(history_payload(&server)))
 }
 

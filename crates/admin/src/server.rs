@@ -16,6 +16,7 @@ use fibril_broker::{
     queue_engine::QueueEngine,
     runtime_settings::{RuntimeSettings, RuntimeSettingsManager, RuntimeSettingsSnapshot},
 };
+use fibril_broker::access::Action;
 use fibril_util::StaticAuthHandler;
 #[cfg(not(debug_assertions))]
 use rust_embed::RustEmbed;
@@ -28,7 +29,7 @@ use tower_http::services::ServeDir;
 
 use crate::{
     auth::{
-        AdminCaller, AdminSessions, basic_credentials, clear_session_cookie_header,
+        AdminCaller, AdminSessions, Permit, basic_credentials, clear_session_cookie_header,
         session_cookie, session_cookie_header, verify_operator,
     },
     routes,
@@ -459,8 +460,10 @@ pub trait AccessAdmin: Send + Sync + 'static {
     /// exists, and its token, if it used one, is neither revoked nor
     /// expired. Asked on each request of a dashboard session.
     async fn still_valid(&self, principal: &str) -> bool;
-    /// Whether the principal holds every action without a resource limit.
-    async fn is_full_administrator(&self, principal: &str) -> bool;
+    /// What a signed-in principal may do under the policy in effect.
+    /// `None` when it may do nothing: no policy is set, or its token is
+    /// revoked or expired.
+    async fn caller_access(&self, principal: &str) -> Option<crate::auth::CallerAccess>;
 }
 
 pub struct AdminConfig {
@@ -706,20 +709,18 @@ impl AdminServer {
         Some(AdminCaller::User(principal))
     }
 
-    /// Admit a request to a route that the access policy does not cover
-    /// action by action yet. Such routes are open to the operator and to
-    /// users who hold every action. A user with less is refused with 403,
-    /// so admitting broker users to the admin API never gives one of them
-    /// more than their roles allow.
-    pub(crate) async fn authorize(&self, headers: &HeaderMap) -> Result<AdminCaller, StatusCode> {
+    /// Identify the caller of a request and gather what it may do. Refuses
+    /// with 401 only. What the caller may do is each route's question.
+    pub(crate) async fn permit(&self, headers: &HeaderMap) -> Result<Permit, StatusCode> {
         match self.caller(headers).await? {
-            AdminCaller::Operator => Ok(AdminCaller::Operator),
-            AdminCaller::User(user) => match &self.access {
-                Some(access) if access.is_full_administrator(&user).await => {
-                    Ok(AdminCaller::User(user))
-                }
-                _ => Err(StatusCode::FORBIDDEN),
-            },
+            AdminCaller::Operator => Ok(Permit::operator()),
+            AdminCaller::User(principal) => {
+                let access = match &self.access {
+                    Some(access) => access.caller_access(&principal).await,
+                    None => None,
+                };
+                Ok(Permit::user(principal, access))
+            }
         }
     }
 
@@ -1045,6 +1046,7 @@ impl AdminServer {
                 "/admin/api/access",
                 get(routes::access_policy).put(routes::replace_access_policy),
             )
+            .route("/admin/api/access/me", get(routes::access_me))
             .route("/admin/api/access/history", get(routes::access_history))
             .route(
                 "/admin/api/access/rollback",
@@ -1123,24 +1125,35 @@ async fn not_found() -> impl IntoResponse {
     })
 }
 
-async fn page_auth(server: &AdminServer, headers: &HeaderMap) -> Result<(), Redirect> {
-    server.authorize(headers).await.map(|_| ()).map_err(|status| {
-        // A signed-in user without every action is sent to the one page
-        // open to them. Sending them to the login form would loop, since
-        // their credentials are valid.
-        if status == StatusCode::FORBIDDEN {
-            Redirect::to("/admin/access")
-        } else {
-            Redirect::to("/login")
-        }
-    })
+/// Admit a caller to a page. `needs` lists the actions that open it, any
+/// one is enough, and an empty list opens it to every signed-in caller:
+/// such a page shows only what its API routes give that caller.
+async fn page_auth(
+    server: &AdminServer,
+    headers: &HeaderMap,
+    needs: &[Action],
+) -> Result<(), Redirect> {
+    let permit = server
+        .permit(headers)
+        .await
+        .map_err(|_| Redirect::to("/login"))?;
+    if needs.is_empty() || needs.iter().any(|action| permit.allows(*action)) {
+        return Ok(());
+    }
+    // A signed-in user is sent to a page that is open to them. Sending
+    // them to the login form would loop, since their credentials are valid.
+    Err(Redirect::to(if needs == [Action::ClusterView] {
+        "/admin/queues"
+    } else {
+        "/admin/access"
+    }))
 }
 
 async fn overview_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[Action::ClusterView]).await?;
     Ok(render(OverviewPage {
         page: "dashboard",
         title: "Overview",
@@ -1152,7 +1165,7 @@ async fn connections_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[Action::ClusterView]).await?;
     Ok(render(Connections {
         page: "connections",
         title: "Connections",
@@ -1164,7 +1177,7 @@ async fn activity_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[Action::ClusterView]).await?;
     Ok(render(Activity {
         page: "activity",
         title: "Activity",
@@ -1176,7 +1189,7 @@ async fn subscriptions_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[]).await?;
     Ok(render(Subscriptions {
         page: "subscriptions",
         title: "Subscriptions",
@@ -1188,7 +1201,7 @@ async fn queues_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[]).await?;
     Ok(render(Queues {
         page: "queues",
         title: "Queues",
@@ -1202,7 +1215,7 @@ async fn security_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[Action::SettingsView, Action::UsersEdit]).await?;
     Ok(render(SecurityPage {
         page: "security",
         title: "Security",
@@ -1239,7 +1252,7 @@ async fn dlq_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[]).await?;
     Ok(render(DlqPage {
         page: "dlq",
         title: "Dead letters",
@@ -1253,7 +1266,7 @@ async fn queue_detail_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[]).await?;
     Ok(render(QueueDetail {
         page: "queues",
         title: "Queue",
@@ -1265,7 +1278,7 @@ async fn streams_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[]).await?;
     Ok(render(Streams {
         page: "streams",
         title: "Streams",
@@ -1277,7 +1290,7 @@ async fn messages_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[]).await?;
     Ok(render(Messages {
         page: "messages",
         title: "Messages",
@@ -1289,7 +1302,7 @@ async fn diagnostics_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[Action::ClusterView]).await?;
     Ok(render(Diagnostics {
         page: "diagnostics",
         title: "Diagnostics",
@@ -1301,7 +1314,7 @@ async fn topology_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[Action::ClusterView]).await?;
     Ok(render(TopologyPage {
         page: "topology",
         title: "Topology",
@@ -1313,7 +1326,7 @@ async fn settings_page(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Redirect> {
-    page_auth(&server, &headers).await?;
+    page_auth(&server, &headers, &[Action::SettingsView]).await?;
     Ok(render(Settings {
         page: "settings",
         title: "Settings",
@@ -1322,7 +1335,7 @@ async fn settings_page(
 }
 
 async fn login_page(State(server): State<Arc<AdminServer>>, headers: HeaderMap) -> Response {
-    if server.config.auth.is_none() || page_auth(&server, &headers).await.is_ok() {
+    if server.config.auth.is_none() || page_auth(&server, &headers, &[]).await.is_ok() {
         return Redirect::to("/").into_response();
     }
     render(Login {

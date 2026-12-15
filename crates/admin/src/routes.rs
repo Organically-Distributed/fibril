@@ -22,8 +22,29 @@ use fibril_metrics::{BrokerStatsSnapshot, StorageStatsSnapshot, SystemSnapshot, 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::auth::AdminCaller;
+use fibril_broker::access::Action;
+
+use crate::auth::{AdminCaller, Permit};
 use crate::server::{AdminServer, RuntimeSettingsClusterUpdateOutcome};
+
+/// Require a data action on a topic, or answer 403 with the reason. For
+/// routes that return `Result<Response, StatusCode>`.
+macro_rules! need {
+    ($server:expr, $permit:expr, $action:expr, $topic:expr, $group:expr) => {
+        if let Err(message) = $permit.check_topic($action, $topic, $group) {
+            let subject = match $group {
+                Some(group) if !group.is_empty() && group != "default" => {
+                    format!("{}/{group}", $topic)
+                }
+                _ => $topic.to_string(),
+            };
+            $server
+                .audit
+                .refused($permit.name(), "admin_refused", subject, message.clone());
+            return Ok(admin_error(StatusCode::FORBIDDEN, "forbidden", message));
+        }
+    };
+}
 
 #[derive(Serialize)]
 pub struct OverviewResponse {
@@ -325,14 +346,15 @@ pub async fn streams(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
     let Some(streams) = &server.streams else {
         return Ok(Json(serde_json::json!({ "streams": [] })));
     };
     let stats = streams.stream_stats().await;
-    Ok(Json(
-        serde_json::json!({ "streams": serde_json::to_value(stats).unwrap_or_default() }),
-    ))
+    let mut listing =
+        serde_json::json!({ "streams": serde_json::to_value(stats).unwrap_or_default() });
+    caller.filter_listing(&mut listing);
+    Ok(Json(listing))
 }
 
 /// POST /admin/api/streams: declare a Plexus stream.
@@ -341,7 +363,8 @@ pub async fn create_stream(
     headers: axum::http::HeaderMap,
     Json(request): Json<CreateStreamRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
+    need!(server, caller, Action::Declare, request.topic.trim(), None::<&str>);
 
     if request.topic.trim().is_empty() {
         return Ok(admin_error(
@@ -454,14 +477,40 @@ fn locked_status() -> StatusCode {
     StatusCode::from_u16(423).unwrap_or(StatusCode::CONFLICT)
 }
 
-/// Admit a caller to a route outside the access API and say who it is, for
-/// the audit.
+/// Admit a caller who holds an administration action, and say who it is for
+/// the audit. Anyone else gets a 403.
+///
+/// A refused change is recorded. A refused read is not: the dashboard polls,
+/// and a page open in front of a user without the action would fill the
+/// audit by itself.
 pub(crate) async fn check_auth(
     server: &AdminServer,
     headers: &axum::http::HeaderMap,
-) -> Result<crate::auth::AdminCaller, StatusCode> {
-    server.authorize(headers).await
+    action: Action,
+) -> Result<Permit, StatusCode> {
+    let permit = server.permit(headers).await?;
+    match permit.check(action, None) {
+        Ok(()) => Ok(permit),
+        Err(message) => {
+            if !matches!(action, Action::ClusterView | Action::SettingsView) {
+                server
+                    .audit
+                    .refused(permit.name(), "admin_refused", action.as_str(), message);
+            }
+            Err(StatusCode::FORBIDDEN)
+        }
+    }
 }
+
+/// Identify the caller of a route that decides per topic, or filters what
+/// it lists.
+pub(crate) async fn identify(
+    server: &AdminServer,
+    headers: &axum::http::HeaderMap,
+) -> Result<Permit, StatusCode> {
+    server.permit(headers).await
+}
+
 
 /// A buffered queue counts written copies instead of synced ones, so its
 /// policy shows as the `_buffered` form with the same node count.
@@ -486,7 +535,7 @@ pub async fn overview(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<OverviewResponse>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::ClusterView).await?;
 
     Ok(Json(overview_payload(&server).await))
 }
@@ -536,7 +585,7 @@ pub async fn connections(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::ClusterView).await?;
 
     Ok(Json(server.metrics.connections().snapshot()))
 }
@@ -545,16 +594,18 @@ pub async fn subscriptions(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
 
-    Ok(Json(server.metrics.connections().snapshot_subs()))
+    let mut listing = server.metrics.connections().snapshot_subs();
+    caller.filter_listing(&mut listing);
+    Ok(Json(listing))
 }
 
 pub async fn queues(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
 
     let queues = match server.storage.queue_stats_snapshot().await {
         Ok(queues) => queues,
@@ -568,6 +619,10 @@ pub async fn queues(
         }
     };
 
+    let mut queues = queues;
+    queues
+        .queues
+        .retain(|key, _| caller.may_view(&key.topic, key.group.as_deref()));
     Ok(Json(serde_json::to_value(queues).unwrap_or_default()).into_response())
 }
 
@@ -642,13 +697,54 @@ pub(crate) async fn partition_debug_value(
     Ok(value)
 }
 
+/// The debug snapshot as one caller may see it. A caller who views
+/// everything gets it whole. Anyone else gets the partitions of the topics
+/// they may `view`, with the counts redone, and none of the node-wide
+/// sections: those describe the node across every topic, which is what
+/// `cluster.view` is for.
+fn limited_debug(caller: &Permit, mut value: serde_json::Value) -> serde_json::Value {
+    if caller.views_everything() {
+        return value;
+    }
+    caller.filter_listing(&mut value);
+    let node_wide = caller.allows(Action::ClusterView);
+    if let Some(object) = value.as_object_mut() {
+        let (count, materialized) = match object.get("queues").and_then(|q| q.as_array()) {
+            Some(queues) => (
+                queues.len(),
+                queues
+                    .iter()
+                    .filter(|queue| queue["materialized"] == true)
+                    .count(),
+            ),
+            None => (0, 0),
+        };
+        object.insert("queue_count".into(), count.into());
+        object.insert("materialized_queue_count".into(), materialized.into());
+        if !node_wide {
+            object.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "queues"
+                        | "queue_count"
+                        | "materialized_queue_count"
+                        | "broker_activity"
+                        | "replication_followers"
+                        | "owned_replicas"
+                )
+            });
+        }
+    }
+    value
+}
+
 pub async fn queues_debug(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
     match partition_debug_value(&server, false).await {
-        Ok(value) => Ok(Json(value).into_response()),
+        Ok(value) => Ok(Json(limited_debug(&caller, value)).into_response()),
         Err(response) => Ok(response),
     }
 }
@@ -659,9 +755,9 @@ pub async fn streams_debug(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
     match partition_debug_value(&server, true).await {
-        Ok(value) => Ok(Json(value).into_response()),
+        Ok(value) => Ok(Json(limited_debug(&caller, value)).into_response()),
         Err(response) => Ok(response),
     }
 }
@@ -671,7 +767,15 @@ pub async fn inspect_messages(
     headers: axum::http::HeaderMap,
     Query(query): Query<InspectMessagesQuery>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
+    // Listing what is stored shows offsets, states and sizes, which is
+    // `view`. The payloads themselves are `read`.
+    let needed = if query.include_payload {
+        Action::Read
+    } else {
+        Action::View
+    };
+    need!(server, caller, needed, query.topic.trim(), query.group.as_deref());
     let group = normalize_group(query.group);
     let status_filter = match parse_status_filter(query.status) {
         Ok(filter) => filter,
@@ -760,7 +864,7 @@ pub async fn topology(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::ClusterView).await?;
 
     let coordination = match &server.coordination {
         Some(coordination) => {
@@ -887,7 +991,7 @@ pub async fn cohorts(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::ClusterView).await?;
 
     let cohorts = match &server.cohorts {
         Some(provider) => provider(),
@@ -901,7 +1005,7 @@ pub async fn add_coordination_voting_member(
     headers: axum::http::HeaderMap,
     Json(request): Json<AddCoordinationVotingMemberRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::ClusterManage).await?;
 
     if request.addr.parse::<std::net::SocketAddr>().is_err() {
         return Ok(admin_error(
@@ -944,7 +1048,7 @@ pub async fn remove_coordination_voting_member(
     headers: axum::http::HeaderMap,
     Json(request): Json<RemoveCoordinationVotingMemberRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::ClusterManage).await?;
 
     let Some(manager) = &server.coordination_membership else {
         return Ok(admin_error(
@@ -979,7 +1083,8 @@ pub async fn repartition_queue(
     headers: axum::http::HeaderMap,
     Json(request): Json<RepartitionQueueRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
+    need!(server, caller, Action::Declare, request.topic.trim(), request.group.as_deref());
 
     if request.partition_count == 0 {
         return Ok(admin_error(
@@ -1051,7 +1156,7 @@ async fn recovery_override(
     request: RecoveryResourceRequest,
     accept_loss: bool,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::ClusterManage).await?;
     if accept_loss && !request.confirm_data_loss {
         return Ok(admin_error(
             StatusCode::BAD_REQUEST,
@@ -1133,7 +1238,7 @@ pub async fn reload_tls(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::SettingsEdit).await?;
     let Some(reload) = &server.tls_reload else {
         return Ok(admin_error(
             StatusCode::NOT_FOUND,
@@ -1197,7 +1302,8 @@ pub async fn publish_test_message(
     headers: axum::http::HeaderMap,
     Json(request): Json<TestPublishRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
+    need!(server, caller, Action::Publish, request.topic.trim(), request.group.as_deref());
 
     let Some(publisher) = &server.test_publisher else {
         return Ok(admin_error(
@@ -1253,7 +1359,7 @@ pub async fn drain(
     headers: axum::http::HeaderMap,
     Json(request): Json<DrainRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::ClusterManage).await?;
 
     let Some(controller) = &server.drain else {
         return Ok(admin_error(
@@ -1284,7 +1390,7 @@ pub async fn runtime_settings(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::SettingsView).await?;
 
     let Some(runtime_settings) = &server.runtime_settings else {
         return Err(StatusCode::NOT_FOUND);
@@ -1322,7 +1428,7 @@ pub async fn local_storage_settings(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::SettingsView).await?;
     let settings = server
         .local_storage_settings
         .as_ref()
@@ -1336,7 +1442,7 @@ pub async fn update_local_storage_settings(
     Json(request): Json<fibril_broker::local_storage_settings::LocalStorageUpdate>,
 ) -> Result<Response, StatusCode> {
     use fibril_broker::local_storage_settings::LocalStorageError;
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::SettingsEdit).await?;
     let settings = server
         .local_storage_settings
         .as_ref()
@@ -1383,7 +1489,7 @@ pub async fn startup_config(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<crate::server::StartupConfigSummary>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::SettingsView).await?;
 
     server
         .startup_config
@@ -1397,7 +1503,7 @@ pub async fn update_runtime_settings(
     headers: axum::http::HeaderMap,
     Json(request): Json<UpdateRuntimeSettingsRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::SettingsEdit).await?;
 
     let Some(runtime_settings) = &server.runtime_settings else {
         return Err(StatusCode::NOT_FOUND);
@@ -1572,12 +1678,47 @@ fn lifetime_text(secs: u64) -> String {
     format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
+/// Refuse a credential change on a user who can change the whole policy,
+/// unless the caller can as well.
+///
+/// Setting a password or making a token for a user is a way to act as that
+/// user. Without this, `users.edit` alone would reach `access.edit`, and
+/// with it everything, through any user who holds it.
+async fn guard_credentials(
+    server: &AdminServer,
+    caller: &Permit,
+    username: &str,
+) -> Result<(), Response> {
+    if caller.allows(Action::AccessEdit) {
+        return Ok(());
+    }
+    let root_editors = match &server.access {
+        Some(access) => access
+            .policy()
+            .await
+            .map(|view| view.root_editors)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if !root_editors.iter().any(|editor| editor == username) {
+        return Ok(());
+    }
+    let message = format!(
+        "user `{username}` holds `access.edit` without resources. Changing that user's \
+         password, tokens or existence needs the same"
+    );
+    server
+        .audit
+        .refused(caller.name(), "admin_refused", username, message.clone());
+    Err(admin_error(StatusCode::FORBIDDEN, "forbidden", message))
+}
+
 pub async fn list_tokens(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
     axum::extract::Path(username): axum::extract::Path<String>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::UsersEdit).await?;
     let Some(users) = &server.users else {
         return Err(StatusCode::NOT_FOUND);
     };
@@ -1593,10 +1734,13 @@ pub async fn create_token(
     axum::extract::Path(username): axum::extract::Path<String>,
     Json(request): Json<CreateTokenRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::UsersEdit).await?;
     let Some(users) = &server.users else {
         return Err(StatusCode::NOT_FOUND);
     };
+    if let Err(refused) = guard_credentials(&server, &caller, &username).await {
+        return Ok(refused);
+    }
     let invalid = |message: String| admin_error(StatusCode::BAD_REQUEST, "invalid_token", message);
 
     let label = request.label.trim().to_string();
@@ -1679,10 +1823,13 @@ pub async fn revoke_token(
     headers: axum::http::HeaderMap,
     axum::extract::Path((username, id)): axum::extract::Path<(String, String)>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::UsersEdit).await?;
     let Some(users) = &server.users else {
         return Err(StatusCode::NOT_FOUND);
     };
+    if let Err(refused) = guard_credentials(&server, &caller, &username).await {
+        return Ok(refused);
+    }
     Ok(match users.revoke_token(&username, &id).await {
         Ok(()) => {
             server.audit.record_by(
@@ -1703,7 +1850,7 @@ pub async fn list_users(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Vec<crate::server::AdminUserInfo>>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::UsersEdit).await?;
     let Some(users) = &server.users else {
         return Err(StatusCode::NOT_FOUND);
     };
@@ -1718,10 +1865,13 @@ pub async fn upsert_user(
     headers: axum::http::HeaderMap,
     Json(request): Json<UpsertUserRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::UsersEdit).await?;
     let Some(users) = &server.users else {
         return Err(StatusCode::NOT_FOUND);
     };
+    if let Err(refused) = guard_credentials(&server, &caller, &request.username).await {
+        return Ok(refused);
+    }
     if request.service && !request.password.is_empty() {
         return Ok(admin_error(
             StatusCode::BAD_REQUEST,
@@ -1777,10 +1927,13 @@ pub async fn remove_user(
     headers: axum::http::HeaderMap,
     axum::extract::Path(username): axum::extract::Path<String>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::UsersEdit).await?;
     let Some(users) = &server.users else {
         return Err(StatusCode::NOT_FOUND);
     };
+    if let Err(refused) = guard_credentials(&server, &caller, &username).await {
+        return Ok(refused);
+    }
     match users.remove_user(&username).await {
         Ok(()) => {
             server.audit.record_by(
@@ -1892,6 +2045,26 @@ fn access_error_response(error: crate::server::AccessPolicyUpdateError) -> Respo
             )
         }
     }
+}
+
+/// GET /admin/api/access/me: who the caller is and which administration
+/// actions it holds, so a client can leave out what would be refused.
+pub async fn access_me(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let permit = server.permit(&headers).await?;
+    let actions: serde_json::Map<String, serde_json::Value> = Action::ALL
+        .into_iter()
+        .map(|action| (action.as_str().to_string(), permit.allows(action).into()))
+        .collect();
+    Ok(Json(serde_json::json!({
+        "caller": permit.name(),
+        "operator": matches!(permit.caller, AdminCaller::Operator),
+        // For a data action, true means on every topic. A caller limited to
+        // some topics has it false here and is answered per topic.
+        "actions": actions,
+    })))
 }
 
 pub async fn access_policy(
@@ -2071,7 +2244,7 @@ pub async fn global_dlq(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<GlobalDlqView>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::SettingsView).await?;
 
     server
         .storage
@@ -2089,7 +2262,7 @@ pub async fn update_global_dlq(
     headers: axum::http::HeaderMap,
     Json(request): Json<UpdateGlobalDlqRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::SettingsEdit).await?;
 
     let described = match &request.target {
         Some(target) => format!("Global dead-letter target set to {}", target.topic),
@@ -2151,7 +2324,8 @@ pub async fn update_queue_dlq(
     headers: axum::http::HeaderMap,
     Json(request): Json<UpdateQueueDlqRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
+    need!(server, caller, Action::Declare, request.topic.trim(), request.group.as_deref());
 
     let policy = match request.policy {
         QueueDlqPolicyRequest::Discard => DLQDiscardPolicyWire::Discard,
@@ -2234,7 +2408,8 @@ pub async fn create_queue(
     headers: axum::http::HeaderMap,
     Json(request): Json<CreateQueueRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
+    need!(server, caller, Action::Declare, request.topic.trim(), request.group.as_deref());
 
     if request.topic.trim().is_empty() {
         return Ok(admin_error(
@@ -2387,7 +2562,8 @@ pub async fn delete_queue(
     headers: axum::http::HeaderMap,
     Json(request): Json<DeleteQueueRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
+    need!(server, caller, Action::Delete, request.topic.trim(), request.group.as_deref());
 
     if request.topic.trim().is_empty() {
         return Ok(admin_error(
@@ -2470,7 +2646,8 @@ pub async fn replay_dead_letters(
     headers: axum::http::HeaderMap,
     Json(request): Json<ReplayDeadLettersRequest>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = identify(&server, &headers).await?;
+    need!(server, caller, Action::Replay, request.dlq_topic.trim(), request.dlq_group.as_deref());
 
     if request.offsets.is_empty() {
         return Ok(admin_error(
@@ -2537,7 +2714,7 @@ pub async fn tls_info(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::SettingsView).await?;
     let info = match &server.cert_info {
         Some(provider) => provider(),
         None => serde_json::Value::Null,
@@ -2549,7 +2726,7 @@ pub async fn quarantine(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(&server, &headers, Action::ClusterView).await?;
     let quarantined = server.storage.quarantined_partitions();
     Ok(Json(serde_json::json!({
         "policy": format!("{:?}", server.storage.recovery_mismatch_policy()),
@@ -2564,7 +2741,7 @@ pub async fn repair_partition(
     headers: axum::http::HeaderMap,
     Query(query): Query<RepairPartitionQuery>,
 ) -> Result<Response, StatusCode> {
-    let caller = check_auth(&server, &headers).await?;
+    let caller = check_auth(&server, &headers, Action::ClusterManage).await?;
     let group = normalize_group(query.group);
     match server
         .storage

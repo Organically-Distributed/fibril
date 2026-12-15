@@ -10,7 +10,7 @@ mod server;
 mod storage_usage;
 pub mod setup;
 
-pub use auth::AdminCaller;
+pub use auth::{AdminCaller, CallerAccess};
 pub use server::{
     AccessAdmin, AccessCheckRequest, AccessCheckResult, AccessEffectiveRequest,
     AccessEffectiveResult, AccessPolicyHistory, AccessPolicyUpdateError, AccessTopic,

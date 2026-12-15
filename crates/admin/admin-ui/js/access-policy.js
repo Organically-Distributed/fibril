@@ -7,7 +7,7 @@ const ACCESS_DATA_ACTIONS = [
 ];
 const ACCESS_ADMIN_ACTIONS = [
   "settings.view", "settings.edit", "users.edit", "access.edit",
-  "cluster.manage", "attention.note",
+  "cluster.view", "cluster.manage", "attention.note",
 ];
 
 // A rule arrives as a line or as a table. The form edits lines only, so a
@@ -112,6 +112,7 @@ const ACCESS_ADMIN_LABELS = {
   "settings.edit": "Change runtime settings",
   "users.edit": "Create, change and remove users",
   "access.edit": "Change the access policy",
+  "cluster.view": "See the overview, cluster, connections and activity",
   "cluster.manage": "Drain, membership and recovery",
   "attention.note": "Write notes on attention items",
 };
@@ -121,6 +122,7 @@ const ACCESS_ADMIN_WORDS = {
   "settings.edit": "change runtime settings",
   "users.edit": "manage users",
   "access.edit": "change the access policy",
+  "cluster.view": "see the state of the cluster",
   "cluster.manage": "manage the cluster",
   "attention.note": "write attention notes",
 };

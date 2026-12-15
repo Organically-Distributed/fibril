@@ -16,7 +16,6 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::Stream;
 use tokio::sync::broadcast;
 
-use crate::routes::check_auth;
 use crate::server::AdminServer;
 
 /// Push cadence. Matches the freshness the pages had when they polled.
@@ -242,7 +241,7 @@ pub async fn events(
     headers: HeaderMap,
     Query(query): Query<EventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    let permit = crate::routes::identify(&server, &headers).await?;
 
     let mut families = HashSet::new();
     for name in query
@@ -261,15 +260,32 @@ pub async fn events(
     if families.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // The stream is one serialization shared by every subscriber, so it
+    // carries each family whole. A caller who would get a family filtered,
+    // or not at all, is refused here, and the page falls back to polling
+    // the family's own route, which filters for that caller.
+    use fibril_broker::access::Action;
+    let open = families.iter().all(|family| match family {
+        Family::Overview
+        | Family::History
+        | Family::Attention
+        | Family::Connections
+        | Family::Cohorts
+        | Family::Audit => permit.allows(Action::ClusterView),
+        Family::GlobalDlq => permit.allows(Action::SettingsView),
+        Family::QueuesDebug | Family::StreamsDebug | Family::Streams | Family::Subscriptions => {
+            permit.views_everything()
+        }
+    });
+    if !open {
+        return Err(StatusCode::FORBIDDEN);
+    }
 
     // First bundle inline so the page paints on arrival instead of waiting
     // out a tick.
     let mut first = HashMap::with_capacity(families.len());
     for family in &families {
-        first.insert(
-            *family,
-            family_payload(&server, *family).await.to_string(),
-        );
+        first.insert(*family, family_payload(&server, *family).await.to_string());
     }
     let first = assemble_bundle(&first, &families);
 
@@ -345,8 +361,7 @@ mod tests {
         map.insert(Family::History, "{\"b\":2}".to_string());
         map.insert(Family::Attention, "{\"c\":3}".to_string());
 
-        let families: HashSet<Family> =
-            [Family::History, Family::Overview].into_iter().collect();
+        let families: HashSet<Family> = [Family::History, Family::Overview].into_iter().collect();
         let bundle = assemble_bundle(&map, &families).expect("two families present");
         assert_eq!(bundle, "{\"overview\":{\"a\":1},\"history\":{\"b\":2}}");
 
@@ -359,8 +374,7 @@ mod tests {
         let hub = EventBroadcaster::default();
         assert!(hub.union().is_empty());
         let (id_a, _rx_a) = hub.register([Family::Overview].into_iter().collect());
-        let (id_b, _rx_b) =
-            hub.register([Family::Overview, Family::History].into_iter().collect());
+        let (id_b, _rx_b) = hub.register([Family::Overview, Family::History].into_iter().collect());
         assert_eq!(hub.union().len(), 2);
         hub.deregister(id_a);
         assert_eq!(hub.union().len(), 2);

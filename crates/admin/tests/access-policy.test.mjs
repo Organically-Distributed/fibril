@@ -62,7 +62,7 @@ test('the starter policy keeps its owner in full control', () => {
 test('data actions need a topic, administration actions do not', () => {
   assert.equal(access.accessIsDataAction('publish'), true);
   assert.equal(access.accessIsDataAction('access.edit'), false);
-  assert.equal(access.ACCESS_DATA_ACTIONS.length + access.ACCESS_ADMIN_ACTIONS.length, 14);
+  assert.equal(access.ACCESS_DATA_ACTIONS.length + access.ACCESS_ADMIN_ACTIONS.length, 15);
 });
 
 const roundTrip = (spec) => access.accessModelSpec(access.accessRoleModel(spec));

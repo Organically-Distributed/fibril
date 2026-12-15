@@ -307,7 +307,7 @@ mod tests {
     fn a_bare_star_shows_as_every_action_everywhere() {
         let access = policy().effective_access("alice");
         assert_eq!(access.roles, ["ops"]);
-        assert_eq!(admin(&access).len(), 6);
+        assert_eq!(admin(&access).len(), 7);
         assert_eq!(access.edit_scope, None);
         assert_eq!(access.grants.len(), 1);
         assert_eq!(access.grants[0].pattern, "**");
@@ -329,7 +329,7 @@ mod tests {
             }]
         );
         // The deny names data actions only, so administration is untouched.
-        assert_eq!(admin(&access).len(), 6);
+        assert_eq!(admin(&access).len(), 7);
 
         let bob = policy().effective_access("bob");
         assert_eq!(admin(&bob), ["settings.view"]);

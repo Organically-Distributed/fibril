@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use fibril_admin::{
     AccessAdmin, AccessCheckRequest, AccessCheckResult, AccessEffectiveRequest,
     AccessEffectiveResult, AccessPolicyHistory, AccessPolicyUpdateError, AccessPolicyView,
-    AccessTopicActions, AdminCaller,
+    AccessTopicActions, AdminCaller, CallerAccess,
 };
 use fibril_broker::access::{
     Action, DEFAULT_GROUP, Policy, PolicyDocument, Resource, RoleSpec, ScopeRefusal,
@@ -682,14 +682,13 @@ impl<B: PolicyBackend> AccessAdmin for AccessAdminService<B> {
         })
     }
 
-    async fn is_full_administrator(&self, principal: &str) -> bool {
-        let Some(acting) = self.acting(principal) else {
-            return false;
-        };
-        self.current_policy().is_some_and(|policy| {
-            Action::ALL
-                .into_iter()
-                .all(|action| acting.check(&policy, action))
-        })
+    async fn caller_access(&self, principal: &str) -> Option<CallerAccess> {
+        let acting = self.acting(principal)?;
+        let policy = self.current_policy()?;
+        Some(CallerAccess::new(
+            Arc::new(policy),
+            acting.user.to_string(),
+            acting.token_roles,
+        ))
     }
 }

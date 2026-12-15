@@ -39,7 +39,12 @@ pub async fn audit(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Json<AuditResponse>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(
+        &server,
+        &headers,
+        fibril_broker::access::Action::ClusterView,
+    )
+    .await?;
     Ok(Json(audit_payload(&server)))
 }
 

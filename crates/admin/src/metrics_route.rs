@@ -19,13 +19,15 @@ pub async fn metrics(
     State(server): State<Arc<AdminServer>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(
+        &server,
+        &headers,
+        fibril_broker::access::Action::ClusterView,
+    )
+    .await?;
 
     let mut families = node_families(&server);
-    families.extend(forward_families(
-        &server,
-        server.config.metrics_per_channel,
-    ));
+    families.extend(forward_families(&server, server.config.metrics_per_channel));
     families.extend(replication_families(
         &server,
         server.config.metrics_per_channel,
@@ -193,9 +195,8 @@ fn forward_families(server: &AdminServer, per_channel: bool) -> Vec<MetricFamily
     let counter = |name, help, value: u64| {
         MetricFamily::scalar(name, help, MetricKind::Counter, value as f64)
     };
-    let gauge = |name, help, value: u64| {
-        MetricFamily::scalar(name, help, MetricKind::Gauge, value as f64)
-    };
+    let gauge =
+        |name, help, value: u64| MetricFamily::scalar(name, help, MetricKind::Gauge, value as f64);
     let mut requests = Vec::new();
     for op in ForwardOp::ALL {
         for outcome in ForwardOutcome::ALL {
@@ -258,7 +259,10 @@ fn forward_families(server: &AdminServer, per_channel: bool) -> Vec<MetricFamily
         counter(
             "fibril_forward_confirms_total",
             "Forwarded publishes confirmed by their owner.",
-            forward.confirm_latency.count.load(std::sync::atomic::Ordering::Relaxed),
+            forward
+                .confirm_latency
+                .count
+                .load(std::sync::atomic::Ordering::Relaxed),
         ),
         counter(
             "fibril_forward_confirm_latency_microseconds_total",

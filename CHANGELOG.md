@@ -163,14 +163,26 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   Changing the policy needs `access.edit`: without resources for anything,
   or on some resources for delegated administration of roles that stay
   inside them. While a policy is in effect, broker users can sign in to the
-  admin API and the dashboard with their own password. Routes outside the
-  access API are open to them only if they hold every action. The configured
+  admin API and the dashboard with their own password. The configured
   admin login stays outside the policy.
 
 - `fibrilctl access`: `show`, `export` and `apply` for keeping the policy in
   a JSON or TOML file (`apply --dry-run` validates without storing), `role
   set` and `role remove`, `assign` and `unassign`, `off --yes`, and `check`,
   which exits 0 when the user is allowed and 1 when refused.
+
+- The admin API is checked action by action. Each route asks for the
+  action it needs: `declare`, `delete`, `publish`, `view`, `read` and
+  `replay` on the topic for queue and stream routes, and `settings.view`,
+  `settings.edit`, `users.edit`, `cluster.manage` and the new
+  `cluster.view` for the rest. Queue, stream and subscription listings show
+  only the topics the caller may `view`. Before this, a user needed every
+  action to use anything outside the access routes. `cluster.view` covers
+  the overview, topology, connections, attention, the audit and `/metrics`.
+  The dashboard hides the pages a caller cannot open, `GET
+  /admin/api/access/me` reports what the caller holds, and refused changes
+  are recorded in the audit as `admin_refused`. Changing the credentials of
+  a user who can edit the whole policy needs that same permission.
 
 - Service tokens. A service logs in as a user with a token in place of a
   password, so no client changes. A token can be limited to some of the

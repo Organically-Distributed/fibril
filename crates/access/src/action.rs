@@ -32,10 +32,14 @@ pub enum Action {
     AccessEdit,
     ClusterManage,
     AttentionNote,
+    /// See the state of the node and the cluster: overview, topology,
+    /// connections and the activity feed. Added after the others, so it
+    /// takes the last number.
+    ClusterView,
 }
 
 impl Action {
-    pub const ALL: [Action; 14] = [
+    pub const ALL: [Action; 15] = [
         Action::Publish,
         Action::Consume,
         Action::Declare,
@@ -48,6 +52,7 @@ impl Action {
         Action::SettingsEdit,
         Action::UsersEdit,
         Action::AccessEdit,
+        Action::ClusterView,
         Action::ClusterManage,
         Action::AttentionNote,
     ];
@@ -67,6 +72,7 @@ impl Action {
             Action::SettingsEdit => "settings.edit",
             Action::UsersEdit => "users.edit",
             Action::AccessEdit => "access.edit",
+            Action::ClusterView => "cluster.view",
             Action::ClusterManage => "cluster.manage",
             Action::AttentionNote => "attention.note",
         }

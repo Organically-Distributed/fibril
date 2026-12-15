@@ -23,7 +23,8 @@ API and the dashboard.
 Service tokens exist for client connections and for the admin API: created,
 listed and revoked through the admin API, `fibrilctl user token` and the
 dashboard.
-The other admin routes are not checked action by action yet.
+Every admin route asks for the action it needs, and listings show only the
+topics the caller may `view`.
 [Access control](/deployment/access-control/) is the operator guide, with
 examples. The policy is a cluster document. The `seed` and `file` sources
 wait for [configuration sources](/development/config-sources/). Identity for
@@ -93,6 +94,7 @@ Administration actions have no resource:
 | `settings.view`, `settings.edit` | Runtime settings and the global dead-letter target |
 | `users.edit` | Create, change and remove users |
 | `access.edit` | Change roles and their assignment. Without a resource it is root, see delegated administration below |
+| `cluster.view` | See the state of the node and the cluster: overview, topology, connections, attention and the audit |
 | `cluster.manage` | Drain, membership, rebalancing and recovery actions |
 | `attention.note` | Add notes to attention items and snooze them |
 
@@ -401,9 +403,31 @@ with their own name and password and is limited by the policy.
 
 Broker users are admitted only while a policy is in effect. With none, every
 authenticated user may do everything, so admitting them would hand the whole
-admin API to every service account. Until every admin route maps to an action,
-routes outside the access API are open to a user only if that user holds every
-action, so admitting users never gives one of them more than their roles.
+admin API to every service account.
+
+As built, each request resolves its caller once into a permit: the operator,
+who may do anything, or a user with the compiled policy and, for a token, the
+roles it carries. Routes ask the permit for one action, and listings ask it
+per topic, so a listing costs one policy read however many topics it holds.
+
+- `cluster.view` was added for the pages that describe the node as a whole.
+  None of the original actions fit them: they are not settings, and `view`
+  is per topic. Its holder sees every topic's name and metrics through
+  those pages, which is stated in the guide.
+- Listings are filtered after they are built, by walking the JSON for
+  objects that name a topic. The listings come from several subsystems with
+  their own types, and one walk covers them all, including fields added
+  later.
+- The live event stream is one serialization shared by all subscribers. A
+  caller who would get a family filtered is refused the stream, and the
+  page falls back to polling the routes, which filter.
+- `users.edit` can set credentials, so it can act as the users it manages.
+  Guarding every such path by comparing what two users may do is not
+  attempted. The policy itself is guarded: credentials of a holder of
+  unscoped `access.edit` need that permission.
+- Not built: the dashboard does not hide single buttons, `purge` and
+  `attention.note` have no route to check, and a replay does not check
+  `publish` on the queue it writes to.
 
 ## Implementation order
 
@@ -414,7 +438,7 @@ action, so admitting users never gives one of them more than their roles.
 3. Protocol enforcement with per-connection caching, `ERR_FORBIDDEN` and the
    `Forbidden` close reason, in the broker and all clients.
 4. Admin API and dashboard enforcement, filtered listings, and the policy
-   editor with the check box.
+   editor with the check box (implemented, see above for what is left).
 5. Forwarded session checks on both ends.
 6. `fibrilctl access` commands and the effective access view (both
    implemented, see the operator guide).

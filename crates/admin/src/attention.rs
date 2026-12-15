@@ -156,8 +156,7 @@ fn draining_items(server: &AdminServer) -> Vec<AttentionItem> {
         severity: "warning",
         kind: "draining",
         subject: "this broker".to_string(),
-        headline: "This broker is draining - restart it to finish, or it stays parked"
-            .to_string(),
+        headline: "This broker is draining - restart it to finish, or it stays parked".to_string(),
         action_href: "/admin/topology",
     }]
 }
@@ -357,7 +356,12 @@ pub async fn attention(
     State(server): State<Arc<AdminServer>>,
     headers: HeaderMap,
 ) -> Result<Json<AttentionResponse>, StatusCode> {
-    check_auth(&server, &headers).await?;
+    check_auth(
+        &server,
+        &headers,
+        fibril_broker::access::Action::ClusterView,
+    )
+    .await?;
     Ok(Json(attention_payload(&server).await))
 }
 

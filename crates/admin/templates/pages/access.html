@@ -159,7 +159,7 @@
       be revoked at once.</p>
   </div>
   <p class="queue-group-note" id="tok-locked" hidden>Tokens are managed by
-    administrators who hold every action.</p>
+    callers who hold <span class="mono">users.edit</span>.</p>
   <div id="tok-body">
     <div class="settings-inline-form">
       <label class="settings-field">
@@ -1170,7 +1170,7 @@ async function refresh() {
   const [policy, past, users] = await Promise.all([
     api("/admin/api/access").catch(() => null),
     api("/admin/api/access/history").catch(() => null),
-    // The user list is open only to callers who hold every action. Without
+    // The user list is open only to callers who hold `users.edit`. Without
     // it the page still works, minus the "no such user" hints.
     api("/admin/api/users").catch(() => null),
   ]);
@@ -1197,7 +1197,7 @@ async function refresh() {
 }
 
 // Existing topic names feed the suggestions and the "matches now" hints.
-// The listing is open only to callers who hold every action. Without it
+// The listing holds the topics the caller may view. With none of them
 // the editor works the same, minus those hints.
 async function refreshTopics() {
   const data = await api("/admin/api/queues_debug").catch(() => null);

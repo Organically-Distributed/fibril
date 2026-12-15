@@ -16,10 +16,12 @@ reasoning and the parts still to come.
 | `publish`, `consume` and `declare` on client connections | Enforced, in all five clients |
 | Open subscriptions when the policy changes | Closed if they lost `consume` |
 | Requests forwarded through a public broker | Checked as the client's user, by the public broker and again by the owner |
-| `view`, `read`, `delete`, `purge`, `replay` and the administration actions | Accepted in a policy, not enforced yet |
+| `view`, `read`, `declare`, `delete`, `publish` and `replay` on the admin API | Enforced, see [the admin API, route by route](#the-admin-api-route-by-route) |
+| The administration actions on the admin API | Enforced, except `attention.note`, which has no route yet |
+| `purge` | Accepted in a policy. Nothing purges yet, so there is nothing to check |
 | Changing the policy through the admin API | Enforced: `access.edit`, including delegated administration |
 | Service tokens, on client connections and the admin API | Enforced: the token's roles, its expiry and revocation |
-| The rest of the admin API and the dashboard | Open to the configured admin login and to users who hold every action. Other users are refused |
+| Listings on the admin API and the dashboard | Show only the topics the caller may `view` |
 
 Two more limits apply for now. A publish or subscribe that creates a queue on
 a standalone broker needs only `publish` or `consume`, not `declare` as well.
@@ -480,7 +482,7 @@ opens it for that user.
 
 The page also points out users the broker knows that have no role, and names
 in the policy that match no user. Those hints need the user list, which is
-open only to callers who hold every action.
+open to callers who hold `users.edit`.
 
 A user whose roles do not cover the rest of the dashboard lands on the Access
 page after signing in, and the other pages send them back to it.
@@ -615,8 +617,7 @@ WHEN (UTC)           BY        OUTCOME  KIND            SUBJECT        DETAIL
 
 `GET /admin/api/audit` returns the same entries, and the dashboard's
 Activity page lists them with filters for refused requests and for entries
-made by people. Reading the audit needs every action, like the rest of the
-admin API outside the access routes.
+made by people. Reading the audit needs `cluster.view`.
 
 A few things to know about it:
 
@@ -708,15 +709,16 @@ The same operations are on the dashboard's Access page and in the admin API:
 
 A few things to know:
 
-- Managing tokens needs every action, like the rest of the admin API outside
-  the access routes.
+- Managing tokens needs `users.edit`. Making a token for a user who holds
+  `access.edit` without resources needs that same permission, since the
+  token would carry it.
 - Tokens work with or without a policy. Without one, a valid token may do
   everything, as every user may, and can still expire or be revoked.
 - A token also signs in to the admin API, `fibrilctl` and the dashboard,
   as its user's password does, and counts only the roles it carries there
   too. A pipeline can apply the policy with a token limited to a role that
   holds `access.edit`, and that token cannot manage users or read the audit
-  unless its roles cover every action. Changes it makes are recorded under
+  unless its roles say so. Changes it makes are recorded under
   the user and the token id. Like users, tokens are admitted to the admin
   API only while a policy is in effect.
 - A dashboard session opened with a token ends when the token is revoked or
@@ -747,9 +749,50 @@ API stays with the configured login.
 With admin auth off, every caller counts as the configured login. Turn
 `[admin.auth]` on for the policy to mean anything on the admin API.
 
-Outside the access endpoints, the admin API does not yet check action by
-action. Until it does, those routes are open only to the configured login and
-to users who hold every action, and anyone else gets a 403.
+### The admin API, route by route
+
+Every route asks for one action. A caller without it gets a 403, and for a
+data action the answer names the action, the topic and the rule that
+decided, as a client connection would hear it.
+
+| Routes | Needs |
+| --- | --- |
+| Queue, stream and subscription listings, and the partition debug views | Nothing to call them. Each lists only the topics the caller may `view` |
+| Create a queue or stream, change a queue's dead-letter settings, repartition | `declare` on the topic |
+| Delete a queue | `delete` on the topic |
+| Publish a test message | `publish` on the topic |
+| List stored messages | `view` on the topic, and `read` to include payloads |
+| Replay dead letters | `replay` on the dead-letter topic |
+| Overview, history, topology, cohorts, connections, attention, quarantine, the audit, `/metrics` | `cluster.view` |
+| Add or remove a voting member, drain, recovery overrides, repair a quarantined partition | `cluster.manage` |
+| Read runtime settings, startup configuration, local storage settings, the global dead-letter target, certificate details | `settings.view` |
+| Change any of those, reload certificates | `settings.edit` |
+| List, create, change and remove users, and their service tokens | `users.edit` |
+| The access routes | See [who may change the policy](#who-may-change-the-policy). Reading the policy, the check and `GET /admin/api/access/me` are open to every signed-in caller |
+
+`GET /admin/api/access/me` answers who the caller is and which actions it
+holds, so a script or a page can leave out what would be refused.
+
+A few things to know:
+
+- `cluster.view` shows the node and the cluster as a whole, which includes
+  the names and metrics of every topic. Give it to operators, and give
+  `view` on some topics to people who should see only those.
+- A caller limited to some topics gets the partition debug views without
+  their node-wide sections, such as command and log metrics. Those need
+  `cluster.view` as well.
+- `users.edit` can set passwords and make tokens, so its holder can act as
+  the users it manages and reach whatever they may do. The one thing kept
+  out of reach is the policy itself: changing the password or tokens of a
+  user who holds `access.edit` without resources, or removing that user,
+  needs that same permission.
+- A replay puts messages back on the queue they came from. Only `replay` on
+  the dead-letter topic is checked, not `publish` on that queue.
+- Changes that were refused are in the audit as `admin_refused`. Refused
+  reads are not recorded, since an open dashboard page polls.
+- The dashboard hides the pages a caller cannot open, and a page shows
+  only what its routes give that caller. Buttons for actions the caller
+  lacks are still shown and answer with the refusal.
 
 ### Rolling it out
 
@@ -825,16 +868,17 @@ Python and `REASON_CODES.forbidden` in TypeScript.
 | `publish` | Publish and delayed publish | yes |
 | `consume` | Subscribe, and settle that subscription's deliveries | yes |
 | `declare` | Create queues, groups and streams, and change their settings | yes, for client declares |
-| `delete` | Delete queues and streams | not yet |
-| `purge` | Empty a queue | not yet |
-| `replay` | Replay or move dead-lettered messages | not yet |
-| `view` | See a topic's name, settings and metrics | not yet |
-| `read` | Read stored payloads outside a subscription | not yet |
-| `settings.view`, `settings.edit` | Runtime settings | not yet |
-| `users.edit` | Create, change and remove users | not yet |
-| `access.edit` | Change the policy | yes, on the admin API |
-| `cluster.manage` | Drain, membership and recovery actions | not yet |
-| `attention.note` | Notes on attention items | not yet |
+| `delete` | Delete queues and streams | yes, on the admin API |
+| `purge` | Empty a queue | nothing purges yet |
+| `replay` | Replay or move dead-lettered messages | yes, on the admin API |
+| `view` | See a topic's name, settings and metrics | yes, on the admin API |
+| `read` | Read stored payloads outside a subscription | yes, on the admin API |
+| `settings.view`, `settings.edit` | Runtime settings, startup configuration and certificates | yes |
+| `users.edit` | Create, change and remove users and their tokens | yes |
+| `access.edit` | Change the policy | yes |
+| `cluster.view` | See the overview, topology, connections and the audit | yes |
+| `cluster.manage` | Drain, membership and recovery actions | yes |
+| `attention.note` | Notes on attention items | no route yet |
 
 `*` alone means every action. `*` with resources, as in `"*: payroll.**"`,
 means every data action on those resources.
