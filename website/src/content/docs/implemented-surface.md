@@ -475,7 +475,7 @@ See also: [admin dashboard](/admin-dashboard/).
 | Quarantine banner and repair | Implemented | Global banner, `/admin/api/quarantine`, repair endpoint, `/readyz` |
 | Prometheus metrics endpoint | Implemented | `GET /metrics` on the same listener and auth, see [Metrics Export](#metrics-export) |
 | Basic admin auth | Implemented | Login, logout, session cookie, auth-disabled mode |
-| Fine-grained admin roles | Planned | Current model is admin access or auth disabled |
+| Fine-grained admin roles | Implemented | Each admin route asks for one action from the access policy, see [access control](/deployment/access-control/) |
 
 Conditions and limits:
 
@@ -681,7 +681,7 @@ See also: [configuration](/configuration/) for the `auth` section.
 | Admin API checked action by action | Implemented | Each admin route asks for one action: data actions on the topic for queue and stream routes, and `settings.view`, `settings.edit`, `users.edit`, `cluster.view` and `cluster.manage` for the rest. Listings show only the topics the caller may `view`. `GET /admin/api/access/me` reports what the caller holds and `POST /admin/api/access/held` answers per topic. The dashboard hides the pages the caller cannot open and leaves out the controls the caller cannot use, per queue or stream where the action is a data action |
 | Service tokens | Implemented | A token logs a service in as its user in place of a password, optionally limited to some of the user's roles, with an expiry and immediate revocation that closes the subscriptions using it. Stored as a hash in the user document. `fibrilctl user add --service`, `fibrilctl user token create/list/revoke`, the dashboard Access page, and `/admin/api/users/{user}/tokens`. A token also signs in to the admin API and the dashboard, counting only its own roles |
 | Cluster replication of user changes | Implemented | Live edits CAS into the `fibril/auth_users` cluster document and other nodes adopt it, parallel to the runtime-settings document |
-| Authorization (per-topic permissions) | Planned | Separate later arc |
+| Authorization (per-topic permissions) | Implemented | Roles with allow and deny rules per action and topic pattern, see [access control](/deployment/access-control/) |
 
 Conditions and limits:
 

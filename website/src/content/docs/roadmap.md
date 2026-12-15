@@ -205,6 +205,34 @@ The compatibility work follows this order:
   size limits and share spare segment files across a node. The proposed design
   is [resource limits](/development/resource-limits-design/).
 
+## Access control and identity
+
+Roles, per-topic permissions, service tokens and the audit are implemented, see
+[access control](/deployment/access-control/). Client certificates already log a
+service in as the user the certificate names. Remaining:
+
+- Policy from a startup seed or a managed file, and validation of a policy file
+  without a running broker. The proposed design is
+  [configuration sources](/development/config-sources/).
+- Require `declare` when a publish or subscribe would create a queue.
+- Check `publish` on the target queue of a dead-letter replay.
+- Keep the audit across restarts and collect it across nodes. Entries and token
+  last-used times are per node and held in memory today. Storage is shared with
+  the persistent history under performance and observability. Access changes
+  and refusals may need a longer retention than telemetry.
+- Routes for the `purge` and `attention.note` actions.
+- Limits per user: connections and publish rate. Decide whether they live in
+  roles or with [resource limits](/development/resource-limits-design/).
+- Accept signed tokens (JWT) from an external issuer for service logins:
+  verify against configured keys and map a claim to a user and roles. This
+  covers short-lived workload credentials, such as Kubernetes service account
+  tokens, without a secret to hand out.
+- Document the dashboard behind an identity-aware proxy (oauth2-proxy,
+  Pomerium, Cloudflare Access). Assess an opt-in login from a header that a
+  trusted proxy sets.
+- Keep the access checks independent of where a principal came from, so
+  further identity sources stay additive.
+
 ## Large-history recovery availability
 
 Extend large-history acceptance to sustained traffic, multiple simultaneous
@@ -246,9 +274,56 @@ when reducing repeated reads or changing comparison scheduling.
   October 2026, see [buffered queues](/reliability/buffered-queues/) and the
   [design record](/development/afterflush-design/).
 - Add OpenTelemetry export.
-- Ship Grafana dashboards and alert rules, add latency, fsync, process and
-  disk metrics, and keep telemetry history across restarts. The proposed
-  design is [monitoring presets and history](/development/monitoring-design/).
+- Repeat the headline benchmarks with brokers on separate hosts and on network
+  block storage, and lead with a confirmed-publish rate.
+- Ship Grafana dashboards and alert rules, and add latency, fsync, process and
+  disk metrics. The proposed design is
+  [monitoring presets and history](/development/monitoring-design/).
+- Keep operational history across restarts. The dashboard series (30 minutes),
+  the activity feed (512 entries) and the recovery timelines are held in memory
+  and lost when a broker restarts, which is when they are most useful. The
+  monitoring design covers the series, the activity feed and attention
+  transitions in a small per-node log. Extend it to recovery and failover
+  timelines, so a past incident can be read after the node that recovered has
+  restarted, and offer an export of a time window for incident reports.
+
+## Deployment and ecosystem integrations
+
+Fibril is usually run beside other tools. Each item below targets one of them
+and should ship with a tested example.
+
+- **Kubernetes.** Publish a Helm chart and a deployment page: a StatefulSet
+  with one volume per broker, a headless service for coordination peers, a
+  client service that selects only public brokers, an optional ServiceMonitor
+  and an optional dashboard ingress. Derive the node id and peer list from the
+  pod name. Requirements in the broker:
+  - Hand partitions off on SIGTERM. The drain exists on the admin API only,
+    and the server has no termination handler.
+  - Make `/readyz` reflect catch-up after a restart. It reports quarantined
+    partitions only.
+  - State the rolling-update rules while all nodes must run one version.
+  An operator follows the scale-up, scale-down and mixed-version upgrade
+  workflows, since those are what it would automate.
+- **Prometheus and Grafana.** Dashboards and alert rules are tracked under
+  performance and observability. Document scraping `/metrics` with a service
+  token in place of a password.
+- **Trace context.** Define a `traceparent` user header convention. Add client
+  helpers that inject it on publish and continue the trace on delivery,
+  following the OpenTelemetry messaging conventions. This is separate from
+  exporting broker telemetry and needs no broker change.
+- **systemd.** Provide a unit file with restart policy, limits and the
+  environment settings the configuration page already recommends.
+- **Tests and CI.** Provide Testcontainers modules or equivalent fixtures for
+  the client languages, so an application test can start a broker in one line.
+- **Declarative setup.** Assess a Terraform provider or a `fibrilctl apply`
+  for queues, streams, users and policy kept in version control.
+- **Framework adapters.** Assess a Celery transport, a MassTransit transport
+  and similar adapters once the client APIs are frozen. Each needs a
+  concrete user.
+- **Data pipelines.** Assess source and sink connectors for one common
+  pipeline tool, for example Vector or Kafka Connect.
+- **Community.** Open a public discussion channel, starting with GitHub
+  Discussions.
 
 ## Frontend maintainability
 
@@ -282,8 +357,9 @@ These require a concrete use case or further design:
 
 - Reclaim inflight ownership across broker restart and transfer sessions across
   nodes, with a defined startup grace window and redelivery policy.
-- Per-topic authorization and tenancy controls. The proposed design for roles
-  and permissions is [access control](/development/access-control-design/).
+- Single sign-on for the dashboard, mapping external groups to roles, and
+  directory integrations such as LDAP.
+- Hard tenant separation beyond name patterns, such as virtual hosts.
 - Additional clients, such as Java.
 - Richer bounded stream filters and client-side wildcard publishing.
 - Queue expiration based on coordinated inactivity.
