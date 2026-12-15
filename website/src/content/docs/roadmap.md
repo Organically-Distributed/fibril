@@ -115,7 +115,12 @@ The 1.0 acceptance criteria cover four areas:
 2. **Compatibility:** stable client APIs, versioned wire and storage formats,
    a written support policy, and automated compatibility checks.
 3. **Operational lifecycle:** predictable drain, restart, reconnect and upgrade
-   behavior, with typed client outcomes and failure-recovery runbooks.
+   behavior, with typed client outcomes and failure-recovery runbooks. From 1.0
+   on, upgrading a cluster without downtime is officially supported: nodes are
+   replaced one at a time across adjacent versions while clients stay
+   connected or reconnect within their normal grace, and storage formats
+   migrate in place. Releases before 1.0 provide as much of this as is ready
+   and state the limits.
 4. **Security:** authenticated and encrypted client, admin and inter-broker
    connections, with documented trust configuration and credential lifecycle.
 
