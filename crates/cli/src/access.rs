@@ -38,6 +38,25 @@ pub enum AccessCommand {
     Unassign(UnassignArgs),
     /// Remove the policy. Every user may then do everything.
     Off(OffArgs),
+    /// List the current version and the versions kept before it, with who
+    /// changed what and when.
+    History(HistoryArgs),
+    /// Make an earlier version current again. It is stored as a new
+    /// version, so a rollback can itself be rolled back.
+    Rollback(RollbackArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct HistoryArgs {
+    /// Print the history as JSON, including each version's policy.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct RollbackArgs {
+    /// A version from `fibrilctl access history`.
+    version: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -149,6 +168,32 @@ struct PolicyView {
     policy: Option<PolicyDocument>,
     #[serde(default)]
     root_editors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Change {
+    at_ms: u64,
+    by: String,
+    note: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Revision {
+    version: u64,
+    policy: Option<PolicyDocument>,
+    #[serde(default)]
+    change: Option<Change>,
+}
+
+#[derive(Debug, Deserialize)]
+struct History {
+    version: u64,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    change: Option<Change>,
+    #[serde(default)]
+    revisions: Vec<Revision>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -290,6 +335,29 @@ pub async fn run(admin: &AdminClient, command: AccessCommand) -> anyhow::Result<
                 .await?;
             println!("Access control is off.");
         }
+        AccessCommand::History(args) => {
+            let body = admin
+                .access_request(reqwest::Method::GET, "/history", None)
+                .await?;
+            if args.json {
+                let value: serde_json::Value = serde_json::from_str(&body)?;
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                let history: History =
+                    serde_json::from_str(&body).context("failed to decode the history")?;
+                print!("{}", history_table(&history));
+            }
+        }
+        AccessCommand::Rollback(args) => {
+            let body = admin
+                .access_request(
+                    reqwest::Method::POST,
+                    "/rollback",
+                    Some(serde_json::json!({ "version": args.version })),
+                )
+                .await?;
+            report_write(&body, &format!("Rolled back to version {}", args.version))?;
+        }
     }
     Ok(0)
 }
@@ -329,6 +397,63 @@ fn root_editors(body: &str) -> String {
     serde_json::from_str::<Valid>(body)
         .map(|valid| join_or_none(&valid.root_editors))
         .unwrap_or_else(|_| "unknown".to_string())
+}
+
+/// One line per version, newest first, the current one marked.
+fn history_table(history: &History) -> String {
+    let line = |version: u64, mark: &str, on: bool, change: Option<&Change>| {
+        let (when, by, note) = match change {
+            Some(change) => (utc(change.at_ms), change.by.as_str(), change.note.as_str()),
+            None => ("-".to_string(), "-", "-"),
+        };
+        let policy = if on { "on" } else { "off" };
+        format!("{version:>7}{mark:<9} {policy:<6} {when:<20} {by:<16} {note}\n")
+    };
+    if history.version == 0 {
+        return "No policy has been written.\n".to_string();
+    }
+    let mut out = format!(
+        "{:>7}{:<9} {:<6} {:<20} {:<16} {}\n",
+        "VERSION", "", "POLICY", "WHEN (UTC)", "BY", "CHANGE"
+    );
+    out.push_str(&line(
+        history.version,
+        " current",
+        history.enabled,
+        history.change.as_ref(),
+    ));
+    for revision in &history.revisions {
+        out.push_str(&line(
+            revision.version,
+            "",
+            revision.policy.is_some(),
+            revision.change.as_ref(),
+        ));
+    }
+    out
+}
+
+/// `2026-12-15 09:30:00` from milliseconds since the epoch. Written out by
+/// hand to keep a date library out of the CLI for one column.
+fn utc(at_ms: u64) -> String {
+    let secs = at_ms / 1000;
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Civil date from a day count, after Howard Hinnant's algorithm.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
 }
 
 fn join_or_none(names: &[String]) -> String {
@@ -470,6 +595,45 @@ mod tests {
         .unwrap();
         assert_eq!(policy.roles["reader"].allow.len(), 2);
         assert_eq!(policy.users["bob"], ["reader"]);
+    }
+
+    #[test]
+    fn timestamps_print_as_utc_dates() {
+        assert_eq!(utc(0), "1970-01-01 00:00:00");
+        assert_eq!(utc(951_782_400_000), "2000-02-29 00:00:00");
+        assert_eq!(utc(1_797_327_000_000), "2026-12-15 09:30:00");
+    }
+
+    #[test]
+    fn the_history_lists_the_current_version_first() {
+        let history: History = serde_json::from_str(
+            r#"{
+                "version": 3,
+                "enabled": true,
+                "change": { "at_ms": 0, "by": "alice", "note": "saved role support" },
+                "revisions": [
+                    { "version": 2, "policy": null,
+                      "change": { "at_ms": 0, "by": "operator", "note": "turned access control off" } },
+                    { "version": 1, "policy": { "roles": {}, "users": {} } }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let table = history_table(&history);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 4, "{table}");
+        assert!(lines[1].contains("3 current  on "), "{table}");
+        assert!(lines[1].ends_with("saved role support"), "{table}");
+        assert!(
+            lines[2].contains(" off ") && lines[2].contains("operator"),
+            "{table}"
+        );
+        assert!(
+            lines[3].trim_start().starts_with('1') && lines[3].contains(" on "),
+            "{table}"
+        );
+        let empty: History = serde_json::from_str(r#"{ "version": 0 }"#).unwrap();
+        assert_eq!(history_table(&empty), "No policy has been written.\n");
     }
 
     #[test]

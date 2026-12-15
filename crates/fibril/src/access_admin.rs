@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use fibril_admin::{
-    AccessAdmin, AccessCheckRequest, AccessCheckResult, AccessPolicyUpdateError, AccessPolicyView,
-    AdminCaller,
+    AccessAdmin, AccessCheckRequest, AccessCheckResult, AccessPolicyHistory,
+    AccessPolicyUpdateError, AccessPolicyView, AdminCaller,
 };
 use fibril_broker::access::{
     Action, DEFAULT_GROUP, Policy, PolicyDocument, Resource, RoleSpec, ScopeRefusal,
 };
-use fibril_broker::access_store::{AccessPolicyManager, AccessStoreError};
+use fibril_broker::access_store::{
+    AccessPolicyManager, AccessStoreError, PolicyChange, PolicyRevision,
+};
 use fibril_broker::auth_store::UserStoreManager;
 use fibril_coordination_ganglion::{ClusterAccessPolicyUpdateOutcome, GanglionCoordination};
 
@@ -26,6 +28,21 @@ const EDIT_RETRIES: usize = 8;
 pub struct StoredPolicy {
     version: u64,
     document: Option<PolicyDocument>,
+    /// The write that produced this version.
+    change: Option<PolicyChange>,
+    /// Earlier versions, oldest first.
+    history: Vec<PolicyRevision>,
+}
+
+impl StoredPolicy {
+    fn of(snapshot: &fibril_broker::access_store::AccessSnapshot) -> Self {
+        Self {
+            version: snapshot.version,
+            document: snapshot.document.as_deref().cloned(),
+            change: snapshot.change.clone(),
+            history: snapshot.history.as_ref().clone(),
+        }
+    }
 }
 
 pub enum PolicyWriteError {
@@ -42,6 +59,7 @@ pub trait PolicyBackend: Send + Sync + 'static {
         &self,
         expected_version: u64,
         document: Option<PolicyDocument>,
+        change: PolicyChange,
     ) -> Result<StoredPolicy, PolicyWriteError>;
 }
 
@@ -53,23 +71,17 @@ pub struct LocalPolicyBackend {
 #[async_trait]
 impl PolicyBackend for LocalPolicyBackend {
     fn read(&self) -> Result<StoredPolicy, String> {
-        let snapshot = self.store.snapshot();
-        Ok(StoredPolicy {
-            version: snapshot.version,
-            document: snapshot.document.as_deref().cloned(),
-        })
+        Ok(StoredPolicy::of(&self.store.snapshot()))
     }
 
     async fn write(
         &self,
         expected_version: u64,
         document: Option<PolicyDocument>,
+        change: PolicyChange,
     ) -> Result<StoredPolicy, PolicyWriteError> {
-        match self.store.replace(expected_version, document).await {
-            Ok(snapshot) => Ok(StoredPolicy {
-                version: snapshot.version,
-                document: snapshot.document.as_deref().cloned(),
-            }),
+        match self.store.replace(expected_version, document, change).await {
+            Ok(snapshot) => Ok(StoredPolicy::of(&snapshot)),
             Err(AccessStoreError::Conflict { .. }) => Err(PolicyWriteError::Conflict),
             Err(error) => Err(PolicyWriteError::Failed(error.to_string())),
         }
@@ -97,10 +109,16 @@ impl PolicyBackend for GanglionPolicyBackend {
             Some(stored) => StoredPolicy {
                 version: stored.cluster_version,
                 document: stored.policy,
+                change: stored.change,
+                history: stored.history,
             },
+            // The local history stays out of it: its version numbers are
+            // the local store's, not the cluster's.
             None => StoredPolicy {
                 version: 0,
                 document: self.local.snapshot().document.as_deref().cloned(),
+                change: None,
+                history: Vec::new(),
             },
         })
     }
@@ -109,10 +127,11 @@ impl PolicyBackend for GanglionPolicyBackend {
         &self,
         expected_version: u64,
         document: Option<PolicyDocument>,
+        change: PolicyChange,
     ) -> Result<StoredPolicy, PolicyWriteError> {
         let outcome = self
             .coordination
-            .update_access_policy(expected_version, document.as_ref())
+            .update_access_policy(expected_version, document.as_ref(), change)
             .await
             .map_err(|err| PolicyWriteError::Failed(err.to_string()))?;
         match outcome {
@@ -120,12 +139,14 @@ impl PolicyBackend for GanglionPolicyBackend {
                 // Apply on this node without waiting for the sync task, so a
                 // read straight after the write sees the new policy.
                 self.local
-                    .adopt_document(stored.cluster_version, stored.policy.clone())
+                    .adopt_document(stored.cluster_version, stored.stored())
                     .await
                     .map_err(|err| PolicyWriteError::Failed(err.to_string()))?;
                 Ok(StoredPolicy {
                     version: stored.cluster_version,
                     document: stored.policy,
+                    change: stored.change,
+                    history: stored.history,
                 })
             }
             ClusterAccessPolicyUpdateOutcome::Conflict(_) => Err(PolicyWriteError::Conflict),
@@ -190,6 +211,14 @@ fn view(stored: &StoredPolicy) -> AccessPolicyView {
         version: stored.version,
         policy: stored.document.clone(),
         root_editors,
+    }
+}
+
+/// The name a change is recorded under.
+fn author(caller: &AdminCaller) -> &str {
+    match caller {
+        AdminCaller::Operator => "operator",
+        AdminCaller::User(user) => user,
     }
 }
 
@@ -269,12 +298,37 @@ impl<B: PolicyBackend> AccessAdminService<B> {
         &self,
         expected_version: u64,
         document: Option<PolicyDocument>,
+        change: PolicyChange,
     ) -> Result<Result<AccessPolicyView, ()>, AccessPolicyUpdateError> {
         self.validate(document.as_ref())?;
-        match self.backend.write(expected_version, document).await {
+        match self.backend.write(expected_version, document, change).await {
             Ok(stored) => Ok(Ok(view(&stored))),
             Err(PolicyWriteError::Conflict) => Ok(Err(())),
             Err(PolicyWriteError::Failed(message)) => Err(AccessPolicyUpdateError::Failed(message)),
+        }
+    }
+
+    /// Replacing the whole document can change anything, so it needs the
+    /// unscoped permission. While no policy is in effect no user reaches
+    /// this point: users are only admitted under a policy.
+    fn require_root(
+        &self,
+        caller: &AdminCaller,
+        what: &str,
+    ) -> Result<(), AccessPolicyUpdateError> {
+        let AdminCaller::User(user) = caller else {
+            return Ok(());
+        };
+        let root = self
+            .current_policy()
+            .is_some_and(|current| current.check(user, Action::AccessEdit, None).is_allowed());
+        if root {
+            Ok(())
+        } else {
+            Err(AccessPolicyUpdateError::Forbidden(format!(
+                "{what} needs `access.edit` without resources. \
+                 A delegated administrator edits single roles and assignments instead"
+            )))
         }
     }
 
@@ -282,7 +336,12 @@ impl<B: PolicyBackend> AccessAdminService<B> {
     /// current document and the compiled policy it must be authorized
     /// against, and is retried from a fresh read when another writer got in
     /// first, so edits to different roles do not collide for the caller.
-    async fn edit<F>(&self, apply: F) -> Result<AccessPolicyView, AccessPolicyUpdateError>
+    async fn edit<F>(
+        &self,
+        caller: &AdminCaller,
+        note: String,
+        apply: F,
+    ) -> Result<AccessPolicyView, AccessPolicyUpdateError>
     where
         F: Fn(&mut PolicyDocument, &Policy) -> Result<(), AccessPolicyUpdateError> + Send + Sync,
     {
@@ -296,7 +355,8 @@ impl<B: PolicyBackend> AccessAdminService<B> {
             };
             let policy = Policy::compile(&document).map_err(invalid)?;
             apply(&mut document, &policy)?;
-            if let Ok(view) = self.store(stored.version, Some(document)).await? {
+            let change = PolicyChange::now(author(caller), note.clone());
+            if let Ok(view) = self.store(stored.version, Some(document), change).await? {
                 return Ok(view);
             }
         }
@@ -318,25 +378,66 @@ impl<B: PolicyBackend> AccessAdmin for AccessAdminService<B> {
         expected_version: u64,
         policy: Option<PolicyDocument>,
     ) -> Result<AccessPolicyView, AccessPolicyUpdateError> {
-        // Replacing the whole document can change anything, so it needs the
-        // unscoped permission. While no policy is in effect no user reaches
-        // this point: users are only admitted under a policy.
-        if let AdminCaller::User(user) = caller {
-            let root = self
-                .current_policy()
-                .is_some_and(|current| current.check(user, Action::AccessEdit, None).is_allowed());
-            if !root {
-                return Err(AccessPolicyUpdateError::Forbidden(
-                    "replacing the whole policy needs `access.edit` without resources. \
-                     A delegated administrator edits single roles and assignments instead"
-                        .to_string(),
-                ));
-            }
-        }
-        match self.store(expected_version, policy).await? {
+        self.require_root(caller, "replacing the whole policy")?;
+        let note = if policy.is_some() {
+            "replaced the policy"
+        } else {
+            "turned access control off"
+        };
+        let change = PolicyChange::now(author(caller), note);
+        match self.store(expected_version, policy, change).await? {
             Ok(view) => Ok(view),
             Err(()) => Err(AccessPolicyUpdateError::Conflict(view(&self.stored()?))),
         }
+    }
+
+    async fn history(&self) -> Result<AccessPolicyHistory, String> {
+        let stored = self.backend.read()?;
+        let mut revisions = stored.history;
+        // Newest first, the order a person reads a history in.
+        revisions.reverse();
+        Ok(AccessPolicyHistory {
+            version: stored.version,
+            enabled: stored.document.is_some(),
+            change: stored.change,
+            revisions,
+        })
+    }
+
+    async fn rollback(
+        &self,
+        caller: &AdminCaller,
+        version: u64,
+    ) -> Result<AccessPolicyView, AccessPolicyUpdateError> {
+        self.require_root(caller, "rolling the policy back")?;
+        for _ in 0..EDIT_RETRIES {
+            let stored = self.stored()?;
+            let Some(revision) = stored
+                .history
+                .iter()
+                .find(|revision| revision.version == version)
+            else {
+                return Err(AccessPolicyUpdateError::NotFound(format!(
+                    "version {version} is not in the history. \
+                     The history keeps the last {} versions before the current one",
+                    fibril_broker::access_store::HISTORY_LIMIT
+                )));
+            };
+            // The old policy goes through the same checks as a new one: the
+            // users it relied on may be gone since it was written. It is
+            // stored as a new version, so the rollback itself can be undone.
+            let change =
+                PolicyChange::now(author(caller), format!("rolled back to version {version}"));
+            if let Ok(view) = self
+                .store(stored.version, revision.policy.clone(), change)
+                .await?
+            {
+                return Ok(view);
+            }
+        }
+        Err(AccessPolicyUpdateError::Failed(
+            "the access policy kept changing underneath this rollback, try again".to_string(),
+        ))
     }
 
     async fn validate_policy(
@@ -352,7 +453,7 @@ impl<B: PolicyBackend> AccessAdmin for AccessAdminService<B> {
         role: &str,
         spec: RoleSpec,
     ) -> Result<AccessPolicyView, AccessPolicyUpdateError> {
-        self.edit(|document, policy| {
+        self.edit(caller, format!("saved role {role}"), |document, policy| {
             // Both the role as it is and as it would be must be inside the
             // caller's scope. Checking only the new one would let a
             // delegated administrator overwrite a role that reaches outside.
@@ -371,16 +472,20 @@ impl<B: PolicyBackend> AccessAdmin for AccessAdminService<B> {
         caller: &AdminCaller,
         role: &str,
     ) -> Result<AccessPolicyView, AccessPolicyUpdateError> {
-        self.edit(|document, policy| {
-            let Some(existing) = document.roles.get(role) else {
-                return Err(AccessPolicyUpdateError::NotFound(format!(
-                    "role `{role}` is not defined"
-                )));
-            };
-            may_edit_role(caller, policy, role, existing)?;
-            document.roles.remove(role);
-            Ok(())
-        })
+        self.edit(
+            caller,
+            format!("deleted role {role}"),
+            |document, policy| {
+                let Some(existing) = document.roles.get(role) else {
+                    return Err(AccessPolicyUpdateError::NotFound(format!(
+                        "role `{role}` is not defined"
+                    )));
+                };
+                may_edit_role(caller, policy, role, existing)?;
+                document.roles.remove(role);
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -390,7 +495,12 @@ impl<B: PolicyBackend> AccessAdmin for AccessAdminService<B> {
         user: &str,
         roles: Vec<String>,
     ) -> Result<AccessPolicyView, AccessPolicyUpdateError> {
-        self.edit(|document, policy| {
+        let note = if roles.is_empty() {
+            format!("removed {user} from the policy")
+        } else {
+            format!("set roles of {user} to {}", roles.join(", "))
+        };
+        self.edit(caller, note, |document, policy| {
             let before = document.users.get(user).cloned().unwrap_or_default();
             // Only the roles being added or removed need authorizing. A
             // delegated administrator can then manage their own roles on a

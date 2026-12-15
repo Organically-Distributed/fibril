@@ -350,6 +350,38 @@ function accessTemplateModel(key) {
   return model;
 }
 
+// What changes when `to` replaces `from`, one line per role or user. Used
+// to show what a rollback would do before it is done.
+function accessPolicyDiff(from, to) {
+  if (!from && !to) return ["Nothing: access control is off in both."];
+  if (!to) return ["Turns access control off. Every user may then do everything."];
+  if (!from) {
+    const roles = Object.keys(to.roles || {}).length;
+    const users = Object.keys(to.users || {}).length;
+    return [`Turns access control on, with ${roles} role${roles === 1 ? "" : "s"} and ${users} user${users === 1 ? "" : "s"}.`];
+  }
+  const lines = [];
+  const normal = (spec) => JSON.stringify(accessModelSpec(accessRoleModel(spec || {})));
+  const roleNames = [...new Set([...Object.keys(from.roles || {}), ...Object.keys(to.roles || {})])].sort();
+  for (const name of roleNames) {
+    const before = from.roles?.[name];
+    const after = to.roles?.[name];
+    if (!before) lines.push(`Adds role ${name}.`);
+    else if (!after) lines.push(`Removes role ${name}.`);
+    else if (normal(before) !== normal(after)) lines.push(`Changes role ${name}.`);
+  }
+  const userNames = [...new Set([...Object.keys(from.users || {}), ...Object.keys(to.users || {})])].sort();
+  for (const name of userNames) {
+    const before = [...(from.users?.[name] || [])].sort();
+    const after = [...(to.users?.[name] || [])].sort();
+    if (before.join() === after.join()) continue;
+    if (!before.length) lines.push(`Gives ${name} the roles ${after.join(", ")}.`);
+    else if (!after.length) lines.push(`Removes ${name} from the policy.`);
+    else lines.push(`Changes the roles of ${name} from ${before.join(", ")} to ${after.join(", ")}.`);
+  }
+  return lines.length ? lines : ["Nothing: the two versions are the same."];
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     ACCESS_DATA_ACTIONS, ACCESS_ADMIN_ACTIONS, ACCESS_TEMPLATES, accessRuleLine, accessRulesText,
@@ -357,6 +389,6 @@ if (typeof module !== "undefined") {
     accessUsersOfRole, accessStarterPolicy, accessIsDataAction,
     accessSplitRule, accessEmptyModel, accessRoleModel, accessModelSpec, accessModelProblems,
     accessPatternProblem, accessMatchingTopics, accessPatternWords, accessRoleSentences,
-    accessTemplateModel,
+    accessTemplateModel, accessPolicyDiff,
   };
 }

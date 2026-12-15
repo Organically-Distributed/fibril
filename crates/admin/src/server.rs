@@ -256,6 +256,19 @@ pub struct AccessPolicyView {
     pub root_editors: Vec<String>,
 }
 
+/// The current version's origin and the versions before it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccessPolicyHistory {
+    pub version: u64,
+    /// Whether a policy is in effect at the current version.
+    pub enabled: bool,
+    /// The write that produced the current version. Absent when the policy
+    /// was never written, or was written before history was recorded.
+    pub change: Option<fibril_broker::access_store::PolicyChange>,
+    /// Earlier versions, newest first.
+    pub revisions: Vec<fibril_broker::access_store::PolicyRevision>,
+}
+
 #[derive(Debug, Clone)]
 pub enum AccessPolicyUpdateError {
     /// The document failed validation. One message per problem, each naming
@@ -310,6 +323,14 @@ pub trait AccessAdmin: Send + Sync + 'static {
         caller: &AdminCaller,
         expected_version: u64,
         policy: Option<fibril_broker::access::PolicyDocument>,
+    ) -> Result<AccessPolicyView, AccessPolicyUpdateError>;
+    async fn history(&self) -> Result<AccessPolicyHistory, String>;
+    /// Make an earlier version current again, as a new version. Needs the
+    /// same rights as replacing the whole policy.
+    async fn rollback(
+        &self,
+        caller: &AdminCaller,
+        version: u64,
     ) -> Result<AccessPolicyView, AccessPolicyUpdateError>;
     /// Check a draft exactly as a write would, without storing it. Returns
     /// the users who could edit the policy afterwards.
@@ -909,6 +930,11 @@ impl AdminServer {
             .route(
                 "/admin/api/access",
                 get(routes::access_policy).put(routes::replace_access_policy),
+            )
+            .route("/admin/api/access/history", get(routes::access_history))
+            .route(
+                "/admin/api/access/rollback",
+                axum::routing::post(routes::rollback_access_policy),
             )
             .route(
                 "/admin/api/access/validate",

@@ -10,6 +10,10 @@ and enforcement of `publish`, `consume` and `declare` on client connections.
 On the admin API, changing the policy is enforced with `access.edit`,
 including delegated administration, and the dashboard has an Access page
 for editing roles and assignments and for checking a draft before saving it.
+The policy document keeps its own history: each write records its author,
+time and a note, and the last 20 replaced versions stay inside the document,
+so one compare-and-set replaces policy and history together and both
+replicate as one value. A rollback writes an earlier version as a new one.
 The other admin routes are not checked action by action yet.
 [Access control](/deployment/access-control/) is the operator guide, with
 examples. The policy is a cluster document. The `seed` and `file` sources

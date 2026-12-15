@@ -396,6 +396,10 @@ fibrilctl access check bob publish orders.eu --policy policy.toml
 # Print the stored policy and version, or remove the policy.
 fibrilctl access show
 fibrilctl access off --yes
+
+# Who changed what, and back to an earlier version.
+fibrilctl access history
+fibrilctl access rollback 7
 ```
 
 An exported TOML file reads like this:
@@ -461,6 +465,49 @@ open only to callers who hold every action.
 
 A user whose roles do not cover the rest of the dashboard lands on the Access
 page after signing in, and the other pages send them back to it.
+
+### History and rollback
+
+Every write records who made it, when, and what it did, and keeps the
+version it replaced. The last 20 versions before the current one are kept.
+
+```sh
+curl -s http://localhost:8081/admin/api/access/history
+```
+
+```text
+VERSION          POLICY WHEN (UTC)           BY               CHANGE
+      9 current  on     2026-12-15 11:57:25  pat              saved role payments-audit
+      8          on     2026-12-15 11:57:24  alice            set roles of bob to orders-writer, billing-reader
+      7          on     2026-12-15 11:57:24  operator         saved role billing-reader
+```
+
+The table is what `fibrilctl access history` prints. `--json` adds each
+version's policy. `operator` is the configured admin login.
+
+Rolling back makes an earlier version current again:
+
+```sh
+curl -s -X POST http://localhost:8081/admin/api/access/rollback \
+  -H 'content-type: application/json' -d '{"version": 7}'
+```
+
+- The old policy is stored as a new version, here version 10. Version 9
+  stays in the history, so a rollback is undone by rolling back to 9.
+- It is validated like any other write. A version that would lock everyone
+  out today, because the users it relied on are gone, is refused.
+- A version in which access control was off can be rolled back to. That
+  turns access control off.
+- It needs `access.edit` without resources, like replacing the whole policy.
+  Reading the history is open to everyone who can read the policy.
+
+The dashboard's Access page has the same list. **Compare** shows what
+rolling back to a version would change in the current policy, in terms of
+roles and users, before anything is done.
+
+The history is part of the policy document, so it is the same on every node
+and survives restarts. A standalone node that joins a cluster starts a new
+history there.
 
 ### Who may change the policy
 

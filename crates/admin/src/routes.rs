@@ -1636,6 +1636,35 @@ pub async fn replace_access_policy(
     ))
 }
 
+pub async fn access_history(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<crate::server::AccessPolicyHistory>, StatusCode> {
+    let (_, access) = access_caller(&server, &headers).await?;
+    access.history().await.map(Json).map_err(|err| {
+        tracing::error!("access policy history fetch failed: {err}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackAccessPolicyRequest {
+    /// A version from the history.
+    pub version: u64,
+}
+
+pub async fn rollback_access_policy(
+    State(server): State<Arc<AdminServer>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<RollbackAccessPolicyRequest>,
+) -> Result<Response, StatusCode> {
+    let (caller, access) = access_caller(&server, &headers).await?;
+    Ok(access_update_response(
+        access.rollback(&caller, request.version).await,
+    ))
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValidateAccessPolicyRequest {

@@ -285,6 +285,42 @@ async fn policy_edits_are_limited_by_the_callers_access_edit() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "access_policy_lockout");
 
+    // Every write is in the history under its author. Anyone admitted may
+    // read it, and only the unscoped editor may roll back.
+    let (status, history) = api.get(pat, "/access/history").await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["change"]["by"], "alice", "{history}");
+    assert_eq!(history["change"]["note"], "saved role support");
+    let revisions = history["revisions"].as_array().expect("revisions");
+    let authors: Vec<&str> = revisions
+        .iter()
+        .filter_map(|revision| revision["change"]["by"].as_str())
+        .collect();
+    assert!(authors.contains(&"pat"), "{authors:?}");
+    assert!(authors.contains(&"operator"), "{authors:?}");
+    // Newest first: the first revision is the policy before the last write.
+    let previous = revisions[0].clone();
+    assert!(previous["version"].as_u64() < history["version"].as_u64());
+
+    let rollback = json!({ "version": previous["version"] });
+    let (status, body) = api.post(pat, "/access/rollback", rollback.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = api.post(alice, "/access/rollback", rollback).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["policy"], previous["policy"]);
+    assert!(body["version"].as_u64() > history["version"].as_u64());
+    let (_, after) = api.get(alice, "/access/history").await;
+    assert_eq!(
+        after["change"]["note"],
+        format!("rolled back to version {}", previous["version"])
+    );
+    // The version rolled away from is itself kept, so a rollback can be undone.
+    assert_eq!(after["revisions"][0]["version"], history["version"]);
+    let (status, body) = api
+        .post(alice, "/access/rollback", json!({ "version": 999_999 }))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
     // Removing the policy ends the users' admission, and the configured
     // login still works.
     let version = api.get(alice, "/access").await.1["version"].clone();

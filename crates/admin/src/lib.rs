@@ -12,7 +12,7 @@ pub mod setup;
 
 pub use auth::AdminCaller;
 pub use server::{
-    AccessAdmin, AccessCheckRequest, AccessCheckResult, AccessPolicyUpdateError,
+    AccessAdmin, AccessCheckRequest, AccessCheckResult, AccessPolicyHistory, AccessPolicyUpdateError,
     AccessPolicyView, AdminConfig, AdminServer, AdminServerError, AdminUserInfo, BrokerDrainController,
     BrokerTestPublisher, CertInfoProvider, CoordinationMembershipManager, DrainOutcome,
     QueueRepartitionManager, RecoveryOverrideManager, RecoveryResourceKind,

@@ -183,3 +183,25 @@ test('templates give a fresh model each time', () => {
     assert.deepEqual(access.accessModelProblems(model), [], key);
   }
 });
+
+test('a diff says what replacing one version with another does', () => {
+  const now = {
+    roles: { admin: { allow: ['*'] }, support: { allow: ['view: **'] }, extra: {} },
+    users: { alice: ['admin'], bob: ['support'], carol: ['extra'] },
+  };
+  const then = {
+    roles: { admin: { allow: [{ actions: ['*'] }] }, support: { allow: ['view, read: **'] }, old: {} },
+    users: { alice: ['admin'], bob: ['support', 'old'], dave: ['old'] },
+  };
+  assert.deepEqual(access.accessPolicyDiff(now, then), [
+    'Removes role extra.',
+    'Adds role old.',
+    'Changes role support.',
+    'Changes the roles of bob from support to old, support.',
+    'Removes carol from the policy.',
+    'Gives dave the roles old.',
+  ]);
+  assert.deepEqual(access.accessPolicyDiff(now, now), ['Nothing: the two versions are the same.']);
+  assert.match(access.accessPolicyDiff(now, null)[0], /^Turns access control off/);
+  assert.equal(access.accessPolicyDiff(null, then)[0], 'Turns access control on, with 3 roles and 3 users.');
+});

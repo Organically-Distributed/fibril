@@ -172,6 +172,15 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   set` and `role remove`, `assign` and `unassign`, `off --yes`, and `check`,
   which exits 0 when the user is allowed and 1 when refused.
 
+- Access policy history and rollback. Every write records its author, time
+  and what it did, and the last 20 replaced versions are kept inside the
+  policy document, so the history replicates with it. `GET
+  /admin/api/access/history` lists them, `POST /admin/api/access/rollback`
+  makes one current again as a new version, with the usual validation.
+  `fibrilctl access history` and `rollback` do the same, and the dashboard's
+  Access page lists the versions with a comparison against the current
+  policy before a rollback.
+
 - Access page in the admin dashboard. It lists roles in plain sentences with
   the users holding them. The role editor is built from controls: rule rows
   with an allow or deny switch, action chips and topic patterns, switches

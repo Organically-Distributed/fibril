@@ -416,6 +416,24 @@ pub enum ClusterUsersUpdateOutcome {
 pub struct ClusterAccessPolicy {
     pub cluster_version: u64,
     pub policy: Option<fibril_broker::access::PolicyDocument>,
+    /// The write that produced `policy`. Absent in documents written before
+    /// history was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<fibril_broker::access_store::PolicyChange>,
+    /// Earlier versions, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<fibril_broker::access_store::PolicyRevision>,
+}
+
+impl ClusterAccessPolicy {
+    /// The document without its cluster version, as nodes store it.
+    pub fn stored(&self) -> fibril_broker::access_store::StoredAccessPolicy {
+        fibril_broker::access_store::StoredAccessPolicy {
+            policy: self.policy.clone(),
+            change: self.change.clone(),
+            history: self.history.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2726,11 +2744,13 @@ impl GanglionCoordination {
 
     /// Update the access policy as the cluster truth. `expected_version` 0
     /// means no cluster document exists yet. The caller validates the policy
-    /// first, this only orders the write.
+    /// first, this only orders the write. The version being replaced moves
+    /// into the document's history.
     pub async fn update_access_policy(
         &self,
         expected_version: u64,
         policy: Option<&fibril_broker::access::PolicyDocument>,
+        change: fibril_broker::access_store::PolicyChange,
     ) -> Result<ClusterAccessPolicyUpdateOutcome, OpenraftAdapterError> {
         for _ in 0..8 {
             let current_raw = self.cluster_attribute(ACCESS_POLICY_ATTRIBUTE);
@@ -2747,9 +2767,16 @@ impl GanglionCoordination {
                 return Ok(ClusterAccessPolicyUpdateOutcome::Conflict(current_document));
             }
 
+            let next = current_document
+                .as_ref()
+                .map(ClusterAccessPolicy::stored)
+                .unwrap_or_default()
+                .succeed(expected_version, policy.cloned(), change.clone());
             let stored = ClusterAccessPolicy {
                 cluster_version: expected_version + 1,
-                policy: policy.cloned(),
+                policy: next.policy,
+                change: next.change,
+                history: next.history,
             };
             let value = serde_json::to_string(&stored)
                 .map_err(|error| OpenraftAdapterError::Storage(error.to_string()))?;
@@ -2785,7 +2812,16 @@ impl GanglionCoordination {
         tokio::spawn(async move {
             if provider.access_policy_document().ok().flatten().is_none() {
                 if let Some(document) = manager.snapshot().document {
-                    let _ = provider.update_access_policy(0, Some(&document)).await;
+                    // The local history is left behind: its version numbers
+                    // belong to this node's store and would collide with
+                    // the cluster's, which start again at 1.
+                    let change = fibril_broker::access_store::PolicyChange::now(
+                        "node",
+                        "published this node's policy to the cluster",
+                    );
+                    let _ = provider
+                        .update_access_policy(0, Some(&document), change)
+                        .await;
                 }
             }
 
@@ -2821,7 +2857,7 @@ impl GanglionCoordination {
                 if let Some(document) = document {
                     if document.cluster_version > last_applied_cluster_version {
                         match manager
-                            .adopt_document(document.cluster_version, document.policy)
+                            .adopt_document(document.cluster_version, document.stored())
                             .await
                         {
                             Ok(()) => last_applied_cluster_version = document.cluster_version,

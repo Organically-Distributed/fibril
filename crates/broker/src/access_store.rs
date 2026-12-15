@@ -37,10 +37,91 @@ pub enum AccessStoreError {
     Conflict { expected: u64, current: u64 },
 }
 
+/// Earlier versions kept next to the policy. Enough to undo a bad day of
+/// edits, small enough that the document stays cheap to replicate.
+pub const HISTORY_LIMIT: usize = 20;
+
+/// Who wrote a version of the policy, when, and what the write was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyChange {
+    /// Milliseconds since the Unix epoch, by the clock of the node that
+    /// took the write.
+    pub at_ms: u64,
+    /// The user who made the change, or `operator` for the configured admin
+    /// login.
+    pub by: String,
+    /// What the write did, such as `saved role orders-writer`.
+    pub note: String,
+}
+
+impl PolicyChange {
+    pub fn now(by: impl Into<String>, note: impl Into<String>) -> Self {
+        let at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
+        Self {
+            at_ms,
+            by: by.into(),
+            note: note.into(),
+        }
+    }
+}
+
+/// One earlier version of the policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyRevision {
+    pub version: u64,
+    /// `None` when access control was off at this version.
+    pub policy: Option<PolicyDocument>,
+    /// Absent for versions written before history was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<PolicyChange>,
+}
+
 /// The stored form. `policy` is `None` when access control is off.
+///
+/// The history travels inside the same document as the policy. A write then
+/// replaces both in one compare-and-set, so the history can never disagree
+/// with the policy it describes, and it replicates with no machinery of its
+/// own.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StoredAccessPolicy {
     pub policy: Option<PolicyDocument>,
+    /// The write that produced `policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<PolicyChange>,
+    /// Earlier versions, oldest first, at most [`HISTORY_LIMIT`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<PolicyRevision>,
+}
+
+impl StoredAccessPolicy {
+    /// The document that follows this one: `policy` becomes current, and
+    /// what was current, at `version`, moves into the history. Version 0
+    /// stands for "nothing stored yet" and leaves no revision behind.
+    pub fn succeed(
+        &self,
+        version: u64,
+        policy: Option<PolicyDocument>,
+        change: PolicyChange,
+    ) -> StoredAccessPolicy {
+        let mut history = self.history.clone();
+        if version > 0 {
+            history.push(PolicyRevision {
+                version,
+                policy: self.policy.clone(),
+                change: self.change.clone(),
+            });
+        }
+        let excess = history.len().saturating_sub(HISTORY_LIMIT);
+        history.drain(..excess);
+        StoredAccessPolicy {
+            policy,
+            change: Some(change),
+            history,
+        }
+    }
 }
 
 /// The policy in effect at one version.
@@ -54,16 +135,31 @@ pub struct AccessSnapshot {
     /// The validated policy that answers checks. `None` when access control
     /// is off.
     pub policy: Option<Arc<Policy>>,
+    /// The write that produced this version.
+    pub change: Option<PolicyChange>,
+    /// Earlier versions, oldest first.
+    pub history: Arc<Vec<PolicyRevision>>,
 }
 
 impl AccessSnapshot {
-    fn build(version: u64, document: Option<PolicyDocument>) -> Result<Self, PolicyErrors> {
-        let policy = document.as_ref().map(Policy::compile).transpose()?;
+    fn build(version: u64, stored: StoredAccessPolicy) -> Result<Self, PolicyErrors> {
+        let policy = stored.policy.as_ref().map(Policy::compile).transpose()?;
         Ok(Self {
             version,
-            document: document.map(Arc::new),
+            document: stored.policy.map(Arc::new),
             policy: policy.map(Arc::new),
+            change: stored.change,
+            history: Arc::new(stored.history),
         })
+    }
+
+    /// The snapshot as it is stored.
+    pub fn stored(&self) -> StoredAccessPolicy {
+        StoredAccessPolicy {
+            policy: self.document.as_deref().cloned(),
+            change: self.change.clone(),
+            history: self.history.as_ref().clone(),
+        }
     }
 
     /// Whether a principal may perform an action. The node principal used
@@ -95,8 +191,8 @@ impl AccessPolicyManager {
 
     pub async fn load_from_store(store: Arc<GlobalStore>) -> Result<Self, AccessStoreError> {
         let snapshot = match store.get(&access_key()).await? {
-            Some(value) => AccessSnapshot::build(value.version, decode(&value.bytes)?.policy)?,
-            None => AccessSnapshot::build(0, None)?,
+            Some(value) => AccessSnapshot::build(value.version, decode(&value.bytes)?)?,
+            None => AccessSnapshot::build(0, StoredAccessPolicy::default())?,
         };
         let (current, _) = watch::channel(snapshot);
         Ok(Self { store, current })
@@ -114,25 +210,36 @@ impl AccessPolicyManager {
 
     /// Replace the policy if it is still at `expected_version`. `None` turns
     /// access control off. The document is validated before anything is
-    /// written, so an invalid policy never becomes the stored one.
+    /// written, so an invalid policy never becomes the stored one. The
+    /// version being replaced moves into the history.
     pub async fn replace(
         &self,
         expected_version: u64,
         document: Option<PolicyDocument>,
+        change: PolicyChange,
     ) -> Result<AccessSnapshot, AccessStoreError> {
+        // The history is built from the snapshot, so the snapshot must be
+        // the version the caller means. The conditional put below settles
+        // any race that slips past this check.
+        let current = self.snapshot();
+        if current.version != expected_version {
+            return Err(AccessStoreError::Conflict {
+                expected: expected_version,
+                current: current.version,
+            });
+        }
+        let next = current.stored().succeed(expected_version, document, change);
         // Validation result is discarded here and rebuilt with the stored
         // version below, since the version is only known after the write.
-        AccessSnapshot::build(expected_version, document.clone())?;
-        let bytes = encode(&StoredAccessPolicy {
-            policy: document.clone(),
-        })?;
+        AccessSnapshot::build(expected_version, next.clone())?;
+        let bytes = encode(&next)?;
         match self
             .store
             .put(access_key(), bytes, Some(expected_version))
             .await?
         {
             PutOutcome::Stored { version } => {
-                let snapshot = AccessSnapshot::build(version, document)?;
+                let snapshot = AccessSnapshot::build(version, next)?;
                 self.current.send_replace(snapshot.clone());
                 Ok(snapshot)
             }
@@ -150,10 +257,10 @@ impl AccessPolicyManager {
     pub async fn adopt_document(
         &self,
         version: u64,
-        document: Option<PolicyDocument>,
+        stored: StoredAccessPolicy,
     ) -> Result<(), AccessStoreError> {
-        let snapshot = AccessSnapshot::build(version, document.clone())?;
-        let bytes = encode(&StoredAccessPolicy { policy: document })?;
+        let bytes = encode(&stored)?;
+        let snapshot = AccessSnapshot::build(version, stored)?;
         // Unconditional put: coordination owns the decision, local storage
         // is a durable cache of it.
         self.store.put(access_key(), bytes, None).await?;
@@ -288,6 +395,10 @@ mod tests {
         (store, dir)
     }
 
+    fn change(note: &str) -> PolicyChange {
+        PolicyChange::now("tester", note)
+    }
+
     fn policy(json: &str) -> PolicyDocument {
         serde_json::from_str(json).expect("policy document parses")
     }
@@ -317,7 +428,7 @@ mod tests {
             .await
             .expect("load");
         let stored = manager
-            .replace(0, Some(policy(SUPPORT_ONLY)))
+            .replace(0, Some(policy(SUPPORT_ONLY)), change("first"))
             .await
             .expect("store policy");
         assert!(stored.version > 0);
@@ -346,21 +457,31 @@ mod tests {
             .await
             .expect("load");
         let stored = manager
-            .replace(0, Some(policy(SUPPORT_ONLY)))
+            .replace(0, Some(policy(SUPPORT_ONLY)), change("first"))
             .await
             .expect("store policy");
 
         assert!(matches!(
-            manager.replace(0, None).await,
+            manager.replace(0, None, change("stale")).await,
             Err(AccessStoreError::Conflict { expected: 0, current }) if current == stored.version
         ));
         let invalid = policy(r#"{ "roles": { "r": { "allow": ["fly: **"] } } }"#);
         assert!(matches!(
-            manager.replace(stored.version, Some(invalid.clone())).await,
+            manager
+                .replace(stored.version, Some(invalid.clone()), change("invalid"))
+                .await,
             Err(AccessStoreError::Invalid(_))
         ));
         assert!(matches!(
-            manager.adopt_document(99, Some(invalid)).await,
+            manager
+                .adopt_document(
+                    99,
+                    StoredAccessPolicy {
+                        policy: Some(invalid),
+                        ..Default::default()
+                    }
+                )
+                .await,
             Err(AccessStoreError::Invalid(_))
         ));
         assert_eq!(manager.snapshot().version, stored.version);
@@ -389,7 +510,7 @@ mod tests {
         assert!(gate.authorize(None, Action::Publish, orders).is_ok());
 
         manager
-            .replace(0, Some(policy(SUPPORT_ONLY)))
+            .replace(0, Some(policy(SUPPORT_ONLY)), change("first"))
             .await
             .expect("store policy");
         let enforcing = gate.generation();
@@ -441,22 +562,86 @@ mod tests {
             .expect("load");
         let mut watcher = manager.subscribe();
         let stored = manager
-            .replace(0, Some(policy(SUPPORT_ONLY)))
+            .replace(0, Some(policy(SUPPORT_ONLY)), change("first"))
             .await
             .expect("store policy");
         assert!(watcher.has_changed().expect("sender alive"));
         watcher.borrow_and_update();
 
-        let removed = manager.replace(stored.version, None).await.expect("remove");
+        let removed = manager
+            .replace(stored.version, None, change("off"))
+            .await
+            .expect("remove");
         assert!(removed.version > stored.version);
         assert!(watcher.has_changed().expect("sender alive"));
         assert!(removed.allows("bob", Action::Publish, Some(Resource::topic("orders"))));
 
         // An empty policy is not the same as no policy: it denies everyone.
         let empty = manager
-            .replace(removed.version, Some(PolicyDocument::default()))
+            .replace(
+                removed.version,
+                Some(PolicyDocument::default()),
+                change("empty"),
+            )
             .await
             .expect("store empty policy");
         assert!(!empty.allows("bob", Action::View, Some(Resource::topic("orders"))));
+    }
+
+    #[tokio::test]
+    async fn each_write_moves_the_replaced_version_into_the_history() {
+        let (store, _dir) = open_store("access-history").await;
+        let manager = AccessPolicyManager::load_from_store(store.clone())
+            .await
+            .expect("load");
+        let first = manager
+            .replace(0, Some(policy(SUPPORT_ONLY)), change("first"))
+            .await
+            .expect("first write");
+        // Nothing was stored before the first write, so nothing is kept.
+        assert!(first.history.is_empty());
+        assert_eq!(
+            first.change.as_ref().map(|c| c.note.as_str()),
+            Some("first")
+        );
+
+        let second = manager
+            .replace(first.version, None, change("off"))
+            .await
+            .expect("second write");
+        assert_eq!(second.history.len(), 1);
+        assert_eq!(second.history[0].version, first.version);
+        assert_eq!(second.history[0].policy, Some(policy(SUPPORT_ONLY)));
+        assert_eq!(
+            second.history[0].change.as_ref().map(|c| c.note.as_str()),
+            Some("first")
+        );
+
+        let reloaded = AccessPolicyManager::load_from_store(store)
+            .await
+            .expect("reload")
+            .snapshot();
+        assert_eq!(reloaded.history, second.history);
+        assert_eq!(reloaded.change, second.change);
+    }
+
+    #[test]
+    fn the_history_keeps_only_the_newest_versions() {
+        let mut stored = StoredAccessPolicy::default();
+        for version in 0..(HISTORY_LIMIT as u64 + 5) {
+            stored = stored.succeed(version, None, change("write"));
+        }
+        assert_eq!(stored.history.len(), HISTORY_LIMIT);
+        assert_eq!(stored.history.first().map(|r| r.version), Some(5));
+        assert_eq!(
+            stored.history.last().map(|r| r.version),
+            Some(HISTORY_LIMIT as u64 + 4)
+        );
+    }
+
+    #[test]
+    fn a_document_stored_before_history_existed_still_decodes() {
+        let stored = decode(br#"{"policy":null}"#).expect("decode");
+        assert_eq!(stored, StoredAccessPolicy::default());
     }
 }

@@ -163,6 +163,24 @@
   <p id="check-result" class="access-result"></p>
 </section>
 
+<section class="overview-panel" aria-label="History">
+  <div class="overview-panel-heading">
+    <h5>History</h5>
+    <p>Who changed the policy and when. An earlier version can be made current
+      again. That is stored as a new version, so it can be undone the same way.</p>
+  </div>
+  <div class="queue-table-wrap">
+    <table class="table table-compact metric-table">
+      <thead>
+        <tr><th>Version</th><th>When</th><th>By</th><th>Change</th><th></th></tr>
+      </thead>
+      <tbody id="history-rows"></tbody>
+    </table>
+  </div>
+  <p class="queue-group-note" id="history-note" hidden>No policy has been written yet.</p>
+  <p id="history-message" class="op-message"></p>
+</section>
+
 <section class="overview-panel" aria-label="Whole document">
   <details id="doc-details">
     <summary class="access-summary">Whole document</summary>
@@ -197,6 +215,9 @@ let knownUsers = null;
 let knownTopics = [];
 // The role being edited, as the parts the editor has controls for.
 let roleModel = accessEmptyModel();
+let policyHistory = { version: 0, change: null, revisions: [] };
+// The revision whose comparison is open, by version.
+let historyOpen = null;
 let docDirty = false;
 let docLoadedVersion = null;
 
@@ -790,6 +811,88 @@ function describeDraft() {
       : "Nothing on this page is being edited, so the answer matches the saved policy.";
 }
 
+function fmtWhen(change) {
+  if (!change?.at_ms) return "-";
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(change.at_ms));
+}
+
+function renderHistory() {
+  const rows = $("history-rows");
+  rows.replaceChildren();
+  $("history-note").hidden = policyHistory.version > 0;
+  if (policyHistory.version === 0) return;
+  const cell = (text, cls) => {
+    const td = document.createElement("td");
+    if (cls) td.className = cls;
+    td.textContent = text;
+    return td;
+  };
+  const line = (version, change, revision) => {
+    const tr = document.createElement("tr");
+    const number = cell(String(version), "mono");
+    if (!revision) {
+      const chip = document.createElement("span");
+      chip.className = "chip-ok";
+      chip.textContent = "current";
+      number.append(" ", chip);
+    } else if (revision.policy === null) {
+      const chip = document.createElement("span");
+      chip.className = "chip-plain";
+      chip.textContent = "off";
+      number.append(" ", chip);
+    }
+    const actions = cell("", "text-right access-row-actions");
+    if (revision) {
+      actions.append(
+        button(historyOpen === version ? "Hide" : "Compare", "btn btn-sm", () => {
+          historyOpen = historyOpen === version ? null : version;
+          renderHistory();
+        }),
+        " ",
+        button("Roll back", "btn btn-sm btn-warning", () => rollBack(revision)),
+      );
+    }
+    tr.append(number, cell(fmtWhen(change)), cell(change?.by || "-", "mono"), cell(change?.note || "-"), actions);
+    rows.append(tr);
+    if (revision && historyOpen === version) {
+      const detail = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "access-history-detail";
+      const title = document.createElement("div");
+      title.className = "message-muted";
+      title.textContent = `Rolling back to version ${version} would do this to the current policy:`;
+      const list = document.createElement("ul");
+      list.append(...accessPolicyDiff(view.policy, revision.policy).map((text) => {
+        const li = document.createElement("li");
+        li.textContent = text;
+        return li;
+      }));
+      td.append(title, list);
+      detail.append(td);
+      rows.append(detail);
+    }
+  };
+  line(policyHistory.version, policyHistory.change, null);
+  for (const revision of policyHistory.revisions) line(revision.version, revision.change, revision);
+}
+
+async function rollBack(revision) {
+  if (!pageActive()) return;
+  const effect = accessPolicyDiff(view.policy, revision.policy).map((text) => `- ${text}`).join("\n");
+  if (!confirm(`Roll back to version ${revision.version}?\n\n${effect}`)) return;
+  const result = await send("POST", "/admin/api/access/rollback", { version: revision.version });
+  if (!pageActive()) return;
+  settle(result);
+  show("history-message", result.ok
+    ? `Rolled back to version ${revision.version}. The policy is now at version ${result.data.version}.`
+    : failureText(result, "Rollback"), result.ok ? "ok" : "bad");
+  if (result.ok) {
+    historyOpen = null;
+    refresh();
+  }
+}
+
 function fillDoc() {
   $("doc-text").value = view.policy === null ? "null" : JSON.stringify(view.policy, null, 2);
   docDirty = false;
@@ -808,8 +911,9 @@ function adopt(next) {
 
 async function refresh() {
   if (!pageActive()) return;
-  const [policy, users] = await Promise.all([
+  const [policy, past, users] = await Promise.all([
     api("/admin/api/access").catch(() => null),
+    api("/admin/api/access/history").catch(() => null),
     // The user list is open only to callers who hold every action. Without
     // it the page still works, minus the "no such user" hints.
     api("/admin/api/users").catch(() => null),
@@ -824,6 +928,10 @@ async function refresh() {
     return;
   }
   adopt(policy);
+  if (past) {
+    policyHistory = past;
+    renderHistory();
+  }
 }
 
 // Existing topic names feed the suggestions and the "matches now" hints.
@@ -839,11 +947,19 @@ async function refreshTopics() {
   if (!/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || "")) renderRuleRows();
 }
 
+async function refreshHistory() {
+  const past = await api("/admin/api/access/history").catch(() => null);
+  if (!pageActive() || !past) return;
+  policyHistory = past;
+  renderHistory();
+}
+
 // A write returns the new policy, and a conflict returns the current one.
 // Either way the page moves to what the broker now holds.
 function settle(result) {
   if ((result.ok || result.status === 409) && result.data && "version" in result.data) {
     adopt(result.data);
+    refreshHistory();
   }
 }
 
