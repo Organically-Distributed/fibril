@@ -219,8 +219,6 @@ service in as the user the certificate names. Remaining:
 - Policy from a startup seed or a managed file, and validation of a policy file
   without a running broker. The proposed design is
   [configuration sources](/development/config-sources/).
-- Require `declare` when a publish or subscribe would create a queue.
-- Check `publish` on the target queue of a dead-letter replay.
 - Keep the audit across restarts and collect it across nodes. Entries and token
   last-used times are per node and held in memory today. Storage is shared with
   the persistent history under performance and observability. Access changes

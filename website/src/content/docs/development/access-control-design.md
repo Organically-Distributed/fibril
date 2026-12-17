@@ -256,8 +256,13 @@ MCP server.
 - **Creating by use.** A publish or subscribe that would create a queue, group
   or stream, as standalone brokers do for undeclared queues, needs `declare` on
   it as well. Using one that already exists needs only `publish` or `consume`.
-  This part is not implemented: the broker has no cheap way yet to tell an
-  existing queue that is unloaded from one that does not exist. Allowed results
+  The question is asked only where creation can happen: on a subscribe, and
+  on a publish with no publisher cached for the queue, never per message. The
+  storage registry keeps a slot for every queue on disk, loaded or unloaded
+  by idle eviction, and that is what tells an existing queue from a new one.
+  A lookup that fails counts as "does not exist". In a cluster an undeclared
+  queue has no owner and use cannot create it, so only standalone brokers
+  ask. Streams are only ever created by a declare. Allowed results
   are cached per connection and dropped when the policy or the user list
   changes, so the cost is one map lookup per publish with no allocation, and
   nothing at all while no policy is set. Refusals are not cached. Settling a
@@ -445,8 +450,10 @@ per topic, so a listing costs one policy read however many topics it holds.
   allowed pattern counts unless one deny pattern covers it whole. Several
   deny rules that together remove everything still read as held. The cost
   is a control that is offered and then refused, never the reverse.
-- Not built: `purge` and `attention.note` have no route to check, and a
-  replay does not check `publish` on the queue it writes to.
+- A replay reads each requested dead letter's source queue from its headers
+  and asks `publish` there before anything is replayed. A source queue that
+  was deleted since is created again by the replay without asking `declare`.
+- Not built: `purge` and `attention.note` have no route to check.
 
 ## Implementation order
 

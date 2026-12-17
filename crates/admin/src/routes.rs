@@ -2725,6 +2725,59 @@ pub async fn replay_dead_letters(
     }
 
     let dlq_group = normalize_group(request.dlq_group);
+
+    // A replay writes each message back to the queue it was dead-lettered
+    // from, which is a publish there. `replay` on the dead-letter queue alone
+    // would let its holder write to any queue that ever dead-lettered into
+    // it, so `publish` is asked on each target as well. The target is known
+    // only from the message's own headers, hence the read ahead of the
+    // replay. An offset that cannot be read is left to the replay, which
+    // skips it with its reason.
+    if caller.caller != AdminCaller::Operator {
+        for &offset in &request.offsets {
+            let page = match server
+                .storage
+                .inspect_messages(
+                    &request.dlq_topic,
+                    0,
+                    dlq_group.as_deref(),
+                    offset,
+                    1,
+                    InspectMode::ActiveOnly,
+                    false,
+                    0,
+                )
+                .await
+            {
+                Ok(page) => page,
+                Err(err) => {
+                    tracing::error!("DLQ replay could not read offset {offset}: {err}");
+                    return Ok(admin_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "dlq_replay_failed",
+                        "DLQ replay failed",
+                    ));
+                }
+            };
+            let Some(headers) = page
+                .items
+                .into_iter()
+                .find(|item| item.state.offset == offset)
+                .and_then(|item| item.headers)
+            else {
+                continue;
+            };
+            let Some(target) = headers.extra.get("stroma.dlq.source_topic") else {
+                continue;
+            };
+            let target_group = headers
+                .extra
+                .get("stroma.dlq.source_group")
+                .map(String::as_str);
+            need!(server, caller, Action::Publish, target.as_str(), target_group);
+        }
+    }
+
     match server
         .storage
         .replay_dead_letters(&request.dlq_topic, dlq_group.as_deref(), &request.offsets)

@@ -360,3 +360,126 @@ async fn each_admin_route_asks_for_its_own_action() {
 
     server.handle.abort();
 }
+
+/// A replay writes back to the queue each dead letter came from, so it asks
+/// `publish` there as well as `replay` on the dead-letter queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_needs_publish_on_the_queue_it_writes_to() {
+    use fibril_client::{ClientOptions, NewMessage, SubEvent};
+    use std::time::Duration;
+
+    let server = common::boot_server("fibril-access-replay", "api", true, |config| {
+        config.admin.auth.enabled = true;
+        config.admin.auth.username = OPERATOR.0.to_string();
+        config.admin.auth.password = Some(OPERATOR.1.to_string());
+    })
+    .await;
+    let api = Api {
+        http: reqwest::Client::new(),
+        base: format!("http://{}/admin/api", server.admin_addr),
+    };
+
+    for user in ["rae", "kit", "wren"] {
+        let (status, body) = api
+            .post(
+                OPERATOR.0,
+                "/users",
+                json!({ "username": user, "password": PASSWORD }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = api
+        .call(
+            OPERATOR.0,
+            reqwest::Method::PUT,
+            "/global-dlq",
+            Some(json!({ "expected_version": 0, "target": { "topic": "dead.letters" } })),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (status, body) = api
+        .post(
+            OPERATOR.0,
+            "/queues",
+            json!({ "topic": "work.jobs", "policy": "global", "max_retries": 0 }),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+
+    // One message fails its only attempt and lands in the dead-letter queue.
+    let client = ClientOptions::new()
+        .auth("wren", PASSWORD)
+        .connect(server.broker_addr.to_string())
+        .await
+        .expect("connect");
+    client
+        .publisher("work.jobs")
+        .expect("publisher")
+        .publish_confirmed(NewMessage::text("poison"))
+        .await
+        .expect("publish");
+    let mut sub = client
+        .subscribe("work.jobs")
+        .unwrap()
+        .sub()
+        .await
+        .expect("subscribe");
+    match tokio::time::timeout(Duration::from_secs(20), sub.recv()).await {
+        Ok(SubEvent::Delivery(delivery)) => {
+            delivery.retry().await.expect("retry");
+        }
+        other => panic!("expected a delivery, got {other:?}"),
+    }
+    let mut offset = None;
+    for _ in 0..100 {
+        let (status, body) = api.get(OPERATOR.0, "/messages?topic=dead.letters").await;
+        if status == StatusCode::OK
+            && let Some(first) = body["items"].as_array().and_then(|items| items.first())
+        {
+            offset = first["state"]["offset"].as_u64();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let offset = offset.expect("the message reaches the dead-letter queue");
+
+    let (status, body) = api
+        .call(
+            OPERATOR.0,
+            reqwest::Method::PUT,
+            "/access",
+            Some(json!({
+                "expected_version": 0,
+                "policy": {
+                    "roles": {
+                        "ops": { "allow": ["*"] },
+                        "dlq-only": { "allow": ["replay, view, read: dead.**"] },
+                        "dlq-and-work": {
+                            "allow": ["replay, view, read: dead.**", "publish: work.**"]
+                        }
+                    },
+                    "users": { "wren": ["ops"], "rae": ["dlq-only"], "kit": ["dlq-and-work"] }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let replay = json!({ "dlq_topic": "dead.letters", "dlq_group": null, "offsets": [offset] });
+    let (status, body) = api.post("rae", "/dlq/replay", replay.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("`publish` on `work.jobs/default`")),
+        "{body}"
+    );
+
+    let (status, body) = api.post("kit", "/dlq/replay", replay).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["replayed"], 1, "{body}");
+
+    client.shutdown().await;
+    server.handle.abort();
+}

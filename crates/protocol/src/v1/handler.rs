@@ -1279,6 +1279,36 @@ fn access_principal<'a>(
     }
 }
 
+/// Refuse a publish or subscribe that would create its queue without
+/// `declare`. Using a queue that exists needs only `publish` or `consume`,
+/// but a standalone broker creates a queue or group on first use, and that
+/// is what `declare` guards. Returns the refusal message, if any.
+///
+/// Called where creation can happen: a publish with no cached publisher and
+/// a subscribe, never per message. In a cluster an undeclared queue has no
+/// owner, so use cannot create it and `standalone` is false. Streams are
+/// only ever created by a declare. A failed existence lookup counts as
+/// "does not exist", so an error cannot open a way around `declare`.
+async fn creation_by_use_refusal(
+    access: &mut ConnectionAccess,
+    broker: &Broker<StromaEngine>,
+    standalone: bool,
+    principal: Option<&str>,
+    topic: &str,
+    group: Option<&str>,
+) -> Option<String> {
+    if !standalone || !access.enforces(principal) {
+        return None;
+    }
+    if broker.queue_exists(topic, group).await.unwrap_or(false) {
+        return None;
+    }
+    access
+        .check(principal, Action::Declare, topic, group)
+        .err()
+        .map(|message| format!("`{topic}` does not exist yet and using it would create it: {message}"))
+}
+
 /// Close every subscription on the connection that its user may no longer
 /// consume, each with a `Forbidden` notice. Run when the policy changes and
 /// after a reconcile, which can restore subscriptions without a subscribe
@@ -4917,6 +4947,34 @@ where
                     continue;
                 }
 
+                if let Some(message) = creation_by_use_refusal(
+                    &mut access,
+                    &broker,
+                    declare_coordinator.is_none(),
+                    access_principal(
+                        &forwarded_identity,
+                        &authenticated_principal,
+                        &session_principal,
+                    ),
+                    &sub.topic,
+                    sub.group.as_deref(),
+                )
+                .await
+                {
+                    frame_tx_high_prio
+                        .send(try_encode(
+                            Op::SubscribeErr,
+                            frame.request_id,
+                            &ErrorMsg {
+                                code: ERR_FORBIDDEN,
+                                message,
+                            },
+                        )?)
+                        .await?;
+                    metrics.error();
+                    continue;
+                }
+
                 let sub_ok = install_subscription(InstallSubscriptionArgs {
                     broker: broker.clone(),
                     logical: logical.clone(),
@@ -5824,6 +5882,30 @@ where
                         .await;
                         continue;
                     }
+                    if let Some(message) = creation_by_use_refusal(
+                        &mut access,
+                        &broker,
+                        declare_coordinator.is_none(),
+                        access_principal(
+                            &forwarded_identity,
+                            &authenticated_principal,
+                            &session_principal,
+                        ),
+                        &pubreq.topic,
+                        pubreq.group.as_deref(),
+                    )
+                    .await
+                    {
+                        send_error_response_and_count(
+                            &frame_tx_low_prio,
+                            &metrics,
+                            frame.request_id,
+                            ERR_FORBIDDEN,
+                            message,
+                        )
+                        .await;
+                        continue;
+                    }
                     let pubh = match broker
                         .get_publisher(&pubreq.topic, pubreq.partition, &pubreq.group)
                         .await
@@ -6010,6 +6092,30 @@ where
                             &frame_tx_low_prio,
                             &metrics,
                             &forward_stats,
+                        )
+                        .await;
+                        continue;
+                    }
+                    if let Some(message) = creation_by_use_refusal(
+                        &mut access,
+                        &broker,
+                        declare_coordinator.is_none(),
+                        access_principal(
+                            &forwarded_identity,
+                            &authenticated_principal,
+                            &session_principal,
+                        ),
+                        &pubreq.topic,
+                        pubreq.group.as_deref(),
+                    )
+                    .await
+                    {
+                        send_error_response_and_count(
+                            &frame_tx_low_prio,
+                            &metrics,
+                            frame.request_id,
+                            ERR_FORBIDDEN,
+                            message,
                         )
                         .await;
                         continue;

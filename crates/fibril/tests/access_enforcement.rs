@@ -234,3 +234,91 @@ async fn the_policy_decides_what_each_connection_may_do() {
     wes.shutdown().await;
     server.handle.abort();
 }
+
+/// A standalone broker creates a queue or group on first use. Under a policy
+/// that first use needs `declare` too, while a queue that exists needs only
+/// the action being performed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn using_a_queue_that_does_not_exist_needs_declare() {
+    let server = common::boot_server("fibril-access-create", "protocol", true, |_| {}).await;
+    let broker = server.broker_addr.to_string();
+    let admin = server.admin_addr.to_string();
+
+    let http = reqwest::Client::new();
+    for user in ["ada", "uma", "dee"] {
+        let created = http
+            .post(format!("http://{admin}/admin/api/users"))
+            .json(&serde_json::json!({ "username": user, "password": "some-pass" }))
+            .send()
+            .await
+            .expect("create user");
+        assert!(created.status().is_success(), "{}", created.status());
+    }
+
+    // Created by use while nothing is restricted.
+    let uma = connect(&broker, "uma").await;
+    publish(&uma, "jobs.old").await.expect("open publish");
+    uma.shutdown().await;
+
+    put_policy(
+        &admin,
+        serde_json::json!({
+            "roles": {
+                "ops": { "allow": ["*"] },
+                "user": { "allow": ["publish, consume: jobs.**"] },
+                "owner": { "allow": ["declare: jobs.**"] }
+            },
+            "users": { "ada": ["ops"], "uma": ["user"], "dee": ["owner"] }
+        }),
+    )
+    .await;
+
+    // A fresh connection, so nothing about `jobs.old` is remembered.
+    let uma = connect(&broker, "uma").await;
+    publish(&uma, "jobs.old")
+        .await
+        .expect("publish to an existing queue");
+    uma.subscribe("jobs.old")
+        .unwrap()
+        .sub()
+        .await
+        .expect("subscribe to an existing queue");
+
+    assert_forbidden(publish(&uma, "jobs.new").await, "does not exist yet");
+    assert_forbidden(
+        publish(&uma, "jobs.new").await,
+        "`declare` on `jobs.new/default`",
+    );
+    assert_forbidden(
+        uma.subscribe("jobs.new").unwrap().sub().await.map(|_| ()),
+        "`declare` on `jobs.new/default`",
+    );
+    // A new group on an existing topic is a new queue as well.
+    assert_forbidden(
+        uma.subscribe("jobs.old")
+            .unwrap()
+            .group("audit")
+            .unwrap()
+            .sub()
+            .await
+            .map(|_| ()),
+        "`declare` on `jobs.old/audit`",
+    );
+
+    let dee = connect(&broker, "dee").await;
+    dee.declare_queue(QueueConfig::new("jobs.new").unwrap())
+        .await
+        .expect("declare");
+    publish(&uma, "jobs.new")
+        .await
+        .expect("publish once declared");
+    uma.subscribe("jobs.new")
+        .unwrap()
+        .sub()
+        .await
+        .expect("subscribe once declared");
+
+    uma.shutdown().await;
+    dee.shutdown().await;
+    server.handle.abort();
+}

@@ -193,6 +193,12 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
   `POST /admin/api/access/held` answers the data actions held on each of a
   list of topics.
 
+- Two access checks added. On a standalone broker, a publish or subscribe
+  that would create a queue or consumer group needs `declare` on it as well
+  as `publish` or `consume`. An existing queue needs only the action itself.
+  A dead-letter replay needs `publish` on each queue a message returns to,
+  as well as `replay` on the dead-letter topic.
+
 - Service tokens. A service logs in as a user with a token in place of a
   password, so no client changes. A token can be limited to some of the
   user's roles and never gives more than the user has, it expires (90 days

@@ -23,9 +23,16 @@ reasoning and the parts still to come.
 | Service tokens, on client connections and the admin API | Enforced: the token's roles, its expiry and revocation |
 | Listings on the admin API and the dashboard | Show only the topics the caller may `view` |
 
-Two more limits apply for now. A publish or subscribe that creates a queue on
-a standalone broker needs only `publish` or `consume`, not `declare` as well.
-And the policy can only be written through the admin API, not from a file.
+A standalone broker creates a queue or consumer group the first time it is
+published or subscribed to. Under a policy that first use needs `declare` on
+the queue as well as `publish` or `consume`, and a queue that already exists
+needs only the action itself. Give `declare` to whoever sets queues up, or
+declare them ahead of time, and services need only `publish` and `consume`.
+In a cluster a queue is always declared before use, so the question does not
+arise.
+
+One limit applies for now: the policy can only be written through the admin
+API, not from a file.
 
 ## How a policy is read
 
@@ -762,7 +769,7 @@ decided, as a client connection would hear it.
 | Delete a queue | `delete` on the topic |
 | Publish a test message | `publish` on the topic |
 | List stored messages | `view` on the topic, and `read` to include payloads |
-| Replay dead letters | `replay` on the dead-letter topic |
+| Replay dead letters | `replay` on the dead-letter topic, and `publish` on each queue a message returns to |
 | Overview, history, topology, cohorts, connections, attention, quarantine, the audit, `/metrics` | `cluster.view` |
 | Add or remove a voting member, drain, recovery overrides, repair a quarantined partition | `cluster.manage` |
 | Read runtime settings, startup configuration, local storage settings, the global dead-letter target, certificate details | `settings.view` |
@@ -811,8 +818,10 @@ A few things to know:
   out of reach is the policy itself: changing the password or tokens of a
   user who holds `access.edit` without resources, or removing that user,
   needs that same permission.
-- A replay puts messages back on the queue they came from. Only `replay` on
-  the dead-letter topic is checked, not `publish` on that queue.
+- A replay puts messages back on the queue they came from, so it needs
+  `publish` on that queue as well as `replay` on the dead-letter topic. A
+  request naming several dead letters is refused as a whole when the caller
+  lacks `publish` on any of their queues.
 - Changes that were refused are in the audit as `admin_refused`. Refused
   reads are not recorded, since an open dashboard page polls.
 - The dashboard hides the pages a caller cannot open, and a page shows

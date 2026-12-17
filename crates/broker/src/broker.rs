@@ -3300,6 +3300,23 @@ impl<
         self.engine.is_materialized(topic, 0, group)
     }
 
+    /// Whether this node holds a queue for the topic and group, loaded or
+    /// unloaded by idle eviction. A loaded partition 0 answers at once. The
+    /// rest is a scan of the storage registry, which keeps a slot for every
+    /// partition found on disk, so the cost grows with the number of queues
+    /// and callers keep this off per-message paths.
+    pub async fn queue_exists(&self, topic: &str, group: Option<&str>) -> Result<bool, BrokerError> {
+        if self.engine.is_materialized(topic, 0, group) {
+            return Ok(true);
+        }
+        Ok(self
+            .engine
+            .list_partitions()
+            .await?
+            .iter()
+            .any(|(known, _, known_group)| known == topic && known_group.as_deref() == group))
+    }
+
     pub async fn debug_snapshot(&self) -> Result<StromaDebugSnapshot, BrokerError> {
         Ok(self.engine.debug_snapshot().await?)
     }

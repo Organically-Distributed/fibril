@@ -2344,6 +2344,16 @@ async fn refusal_and_forbidden_close(
 #[tokio::test]
 async fn the_owner_checks_a_forwarded_session_as_its_acting_user() {
     let (owner_broker, _owner_dir) = open_broker(true).await;
+    // The queues exist before any client arrives, as they do in a cluster,
+    // where a queue is declared before it has an owner. This owner runs
+    // without coordination, so it would otherwise create them on first use
+    // and ask for `declare`, which no role here holds.
+    for topic in ["orders.eu", "orders.us", "billing.invoices"] {
+        owner_broker
+            .get_publisher(topic, Partition::new(0), &None)
+            .await
+            .expect("create queue");
+    }
     let engine = owner_broker.engine();
     let access = Arc::new(
         AccessPolicyManager::load_from_stroma_engine(&engine)

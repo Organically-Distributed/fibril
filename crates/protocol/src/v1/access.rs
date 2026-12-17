@@ -81,6 +81,14 @@ impl ConnectionAccess {
         true
     }
 
+    /// Whether checks for this principal can refuse at all. False with no
+    /// gate, and with no policy in effect unless the login is a token. Lets
+    /// a caller skip work that only matters ahead of a possible refusal.
+    pub(crate) fn enforces(&self, principal: Option<&str>) -> bool {
+        self.gate.is_some()
+            && (self.generation.enforcing() || principal.is_some_and(is_token_principal))
+    }
+
     /// Drop remembered decisions when the connection's user changes.
     pub(crate) fn forget(&mut self) {
         self.allowed.clear();
