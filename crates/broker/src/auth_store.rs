@@ -376,6 +376,21 @@ impl UserStoreManager {
         self.current.borrow().version
     }
 
+    /// The user a token belongs to, found by the token's id. A caller that
+    /// presents a token alone, with no user name beside it, is identified
+    /// this way before the token is verified as usual. The id is not a
+    /// secret, so finding the user proves nothing by itself.
+    pub fn token_owner(&self, text: &str) -> Option<String> {
+        let (id, _) = parse_token(text)?;
+        let current = self.current.borrow();
+        current
+            .document
+            .users
+            .iter()
+            .find(|(_, user)| user.tokens.contains_key(id))
+            .map(|(name, _)| name.clone())
+    }
+
     /// Check a token presented as the password of `username`. Returns the
     /// token id.
     pub fn verify_token(&self, username: &str, text: &str) -> Result<String, TokenRefusal> {

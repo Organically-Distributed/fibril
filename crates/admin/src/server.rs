@@ -29,7 +29,8 @@ use tower_http::services::ServeDir;
 
 use crate::{
     auth::{
-        AdminCaller, AdminSessions, Permit, basic_credentials, clear_session_cookie_header,
+        AdminCaller, AdminSessions, Permit, basic_credentials, bearer_token,
+        clear_session_cookie_header,
         session_cookie, session_cookie_header, verify_operator,
     },
     routes,
@@ -456,6 +457,10 @@ pub trait AccessAdmin: Send + Sync + 'static {
     /// nothing to limit them, and the admin API stays with the configured
     /// admin login as before.
     async fn authenticate_user(&self, username: &str, password: &str) -> Option<String>;
+    /// The principal a service token signs in as when it is presented
+    /// alone, as a bearer token. The same rules as `authenticate_user`
+    /// apply once the token's user is found.
+    async fn authenticate_token(&self, token: &str) -> Option<String>;
     /// Whether a principal that signed in earlier still stands: its user
     /// exists, and its token, if it used one, is neither revoked nor
     /// expired. Asked on each request of a dashboard session.
@@ -677,6 +682,14 @@ impl AdminServer {
             return self
                 .login(&username, &password)
                 .await
+                .ok_or(StatusCode::UNAUTHORIZED);
+        }
+        if let Some(token) = bearer_token(headers) {
+            let access = self.access.as_ref().ok_or(StatusCode::UNAUTHORIZED)?;
+            return access
+                .authenticate_token(token)
+                .await
+                .map(AdminCaller::User)
                 .ok_or(StatusCode::UNAUTHORIZED);
         }
         let session = session_cookie(headers).ok_or(StatusCode::UNAUTHORIZED)?;
@@ -963,6 +976,7 @@ impl AdminServer {
             .route("/admin/diagnostics", get(diagnostics_page))
             .route("/admin/topology", get(topology_page))
             .route("/admin/settings", get(settings_page))
+            .route("/admin/agents", get(agents_page))
             .route("/admin/api/overview", get(routes::overview))
             .route("/admin/api/history", get(crate::history::history))
             .route("/admin/api/attention", get(crate::attention::attention))
@@ -1093,6 +1107,12 @@ impl AdminServer {
                 "/admin/api/quarantine/repair",
                 axum::routing::post(routes::repair_partition),
             )
+            .route(
+                "/mcp",
+                axum::routing::post(crate::mcp::mcp)
+                    .get(crate::mcp::mcp_not_allowed)
+                    .delete(crate::mcp::mcp_not_allowed),
+            )
             .route("/metrics", get(crate::metrics_route::metrics))
             .route("/healthz", get(|| async { "ok" }))
             .route("/readyz", get(routes::readyz))
@@ -1173,6 +1193,21 @@ async fn connections_page(
     Ok(render(Connections {
         page: "connections",
         title: "Connections",
+        auth_enabled: server.config.auth.is_some(),
+    }))
+}
+
+/// How to connect an agent over MCP. Open to every signed-in caller: the
+/// commands are the same for all, and creating a login from the page is
+/// decided by the user and access routes it calls.
+async fn agents_page(
+    State(server): State<Arc<AdminServer>>,
+    headers: HeaderMap,
+) -> Result<Html<String>, Redirect> {
+    page_auth(&server, &headers, &[]).await?;
+    Ok(render(AgentsPage {
+        page: "agents",
+        title: "Agents",
         auth_enabled: server.config.auth.is_some(),
     }))
 }
@@ -1394,6 +1429,14 @@ async fn logout(State(server): State<Arc<AdminServer>>, headers: HeaderMap) -> R
 #[derive(Template)]
 #[template(path = "pages/overview.html")]
 struct OverviewPage {
+    page: &'static str,
+    title: &'static str,
+    auth_enabled: bool,
+}
+
+#[derive(Template)]
+#[template(path = "pages/agents.html")]
+struct AgentsPage {
     page: &'static str,
     title: &'static str,
     auth_enabled: bool,

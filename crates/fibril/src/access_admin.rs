@@ -672,6 +672,11 @@ impl<B: PolicyBackend> AccessAdmin for AccessAdminService<B> {
             .then(|| username.to_string())
     }
 
+    async fn authenticate_token(&self, token: &str) -> Option<String> {
+        let user = self.users.token_owner(token)?;
+        self.authenticate_user(&user, token).await
+    }
+
     async fn still_valid(&self, principal: &str) -> bool {
         self.acting(principal).is_some_and(|acting| {
             self.users

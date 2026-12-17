@@ -1,0 +1,335 @@
+{% extends "layout.html" %}
+{% block content %}
+<h4 class="metrics-header">Agents</h4>
+<p class="page-desc">Connect a coding agent or AI assistant to this broker over
+  the Model Context Protocol. It can then read what this dashboard shows:
+  attention items, queues, replication, recent activity and settings. Every
+  tool reads. Nothing an agent does here changes the broker.</p>
+
+<section class="overview-panel" aria-label="Address">
+  <div class="overview-panel-heading">
+    <h5><span class="agent-step">1</span> Address</h5>
+    <p>Where the agent reaches this broker. Change it when agents come in
+      through another host name or a proxy.</p>
+  </div>
+  <div class="agent-line">
+    <input id="agent-url" type="url" spellcheck="false" autocomplete="off" aria-label="MCP endpoint address" />
+  </div>
+  <p class="queue-group-note" id="agent-tls-note" hidden>This dashboard is
+    served over plain HTTP, so a token sent to it can be read on the way. Use
+    it on a trusted network only, or turn on TLS first, see
+    <a href="/admin/security">Security</a>.</p>
+</section>
+
+<section class="overview-panel" aria-label="Sign-in">
+  <div class="overview-panel-heading">
+    <h5><span class="agent-step">2</span> Sign-in</h5>
+    <p id="agent-auth-lead"></p>
+  </div>
+
+  <div id="agent-auth-open" hidden>
+    <p class="queue-group-note">This dashboard has no login, so the endpoint
+      needs no token either: anyone who can reach this port can read through
+      it. Turn on the admin login before exposing the port.</p>
+  </div>
+
+  <div id="agent-auth-nopolicy" hidden>
+    <p class="queue-group-note">Service tokens open the admin API only while
+      an access policy is in effect, since without one there is nothing to
+      limit them. <a href="/admin/access">Set up a policy</a> and come back,
+      and this page creates a read-only login in one step. Until then an
+      agent can sign in with the admin login, which is not limited to
+      reading: put <span class="mono">user:password</span> in place of the
+      placeholder below.</p>
+  </div>
+
+  <div id="agent-auth-create" hidden>
+    <div class="settings-form agent-form">
+      <label class="field">
+        <span>Login name</span>
+        <input id="agent-user" type="text" value="agent" spellcheck="false" autocomplete="off" />
+      </label>
+      <label class="field">
+        <span>Token expires after</span>
+        <select id="agent-expiry">
+          <option value="604800">7 days</option>
+          <option value="2592000">30 days</option>
+          <option value="7776000" selected>90 days</option>
+          <option value="31536000">1 year</option>
+        </select>
+      </label>
+      <div class="settings-actions">
+        <button class="btn btn-primary" id="agent-create" type="button">Create a read-only login</button>
+      </div>
+    </div>
+    <p class="queue-group-note">This creates a service user with the role
+      <span class="mono">diagnostics</span>, which may view every queue and
+      stream, the cluster and the settings, and may change nothing. Message
+      payloads stay hidden: add <span class="mono">read</span> to the role on
+      the <a href="/admin/access">Access</a> page if the agent should see them.</p>
+    <p id="agent-create-message" class="op-message"></p>
+  </div>
+
+  <div id="agent-auth-cannot" hidden>
+    <p class="queue-group-note">Creating a login needs the
+      <span class="mono">users.edit</span> and <span class="mono">access.edit</span>
+      permissions. Ask an administrator for a service token, or paste one below.</p>
+  </div>
+
+  <div id="agent-token-row" hidden>
+    <label class="field">
+      <span id="agent-token-label">Token</span>
+      <div class="agent-line">
+        <input id="agent-token" type="text" spellcheck="false" autocomplete="off" placeholder="fbt_..." />
+        <label class="feed-toggle"><input id="agent-inline" type="checkbox" checked> Put the token in the commands</label>
+      </div>
+    </label>
+    <p class="queue-group-note" id="agent-token-note">A token made here is
+      shown this once. It stays on this page until the page is closed and is
+      stored nowhere else.</p>
+  </div>
+</section>
+
+<section class="overview-panel" aria-label="Connect">
+  <div class="overview-panel-heading">
+    <h5><span class="agent-step">3</span> Connect</h5>
+    <p>Pick the client and run what it shows.</p>
+  </div>
+  <div class="agent-tabs" id="agent-tabs" role="tablist" aria-label="Agent client"></div>
+  <div id="agent-panel" role="tabpanel"></div>
+</section>
+
+<section class="overview-panel" aria-label="Check">
+  <div class="overview-panel-heading">
+    <h5><span class="agent-step">4</span> Check</h5>
+    <p>Calls the endpoint from this page with the sign-in above, the way an
+      agent would.</p>
+  </div>
+  <div class="settings-actions">
+    <button class="btn" id="agent-test" type="button">Test the connection</button>
+  </div>
+  <p id="agent-test-message" class="op-message"></p>
+</section>
+
+<div id="agent-config" data-auth-enabled="{% if auth_enabled %}true{% else %}false{% endif %}" hidden></div>
+<script src="/static/js/api.js"></script>
+<script src="/static/js/admin.js"></script>
+<script src="/static/js/agents.js"></script>
+<script>
+const pageActive = window.__capturePage();
+const $ = (id) => document.getElementById(id);
+const AUTH_ENABLED = $("agent-config").dataset.authEnabled === "true";
+
+const DIAGNOSTICS_ROLE = "diagnostics";
+const DIAGNOSTICS_RULES = ["view: **", "cluster.view", "settings.view"];
+
+let activeClient = AGENT_CLIENTS[0].id;
+// Whether the sign-in is a service token or the admin login.
+let scheme = "bearer";
+
+function currentSetup() {
+  const token = $("agent-token").value.trim();
+  return {
+    url: $("agent-url").value.trim() || `${location.origin}/mcp`,
+    auth: AUTH_ENABLED ? scheme : "none",
+    token,
+    inline: $("agent-inline").checked && token !== "",
+  };
+}
+
+function renderTabs() {
+  $("agent-tabs").innerHTML = AGENT_CLIENTS.map((client) =>
+    `<button type="button" role="tab" class="agent-tab${client.id === activeClient ? " active" : ""}"
+       aria-selected="${client.id === activeClient}" data-client="${client.id}">${escapeHtml(client.label)}</button>`
+  ).join("");
+}
+
+function renderPanel() {
+  const client = AGENT_CLIENTS.find((entry) => entry.id === activeClient);
+  const steps = client.steps(currentSetup());
+  $("agent-panel").innerHTML = steps.map((step, index) => {
+    const text = step.text ? `<p class="agent-step-text">${step.text}</p>` : "";
+    const code = step.code
+      ? `<div class="agent-code"><pre><code id="agent-code-${index}">${escapeHtml(step.code)}</code></pre>
+           <button class="btn btn-sm" type="button" data-copy="agent-code-${index}">Copy</button></div>`
+      : "";
+    const link = step.link
+      ? `<p><a class="btn btn-sm btn-primary" href="${escapeHtml(step.link.href)}">${escapeHtml(step.link.label)}</a></p>`
+      : "";
+    return text + code + link;
+  }).join("");
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("Copied");
+  } catch {
+    // The clipboard is unavailable on a plain HTTP origin that is not
+    // localhost. The text stays selectable by hand.
+    toast("Select the text and press Ctrl+C to copy");
+  }
+}
+
+function showAuthState(me, policy) {
+  for (const id of ["agent-auth-open", "agent-auth-nopolicy", "agent-auth-create", "agent-auth-cannot", "agent-token-row"]) {
+    $(id).hidden = true;
+  }
+  if (!AUTH_ENABLED) {
+    $("agent-auth-lead").textContent = "No sign-in is needed.";
+    $("agent-auth-open").hidden = false;
+    return;
+  }
+  $("agent-token-row").hidden = false;
+  if (!policy) {
+    scheme = "basic";
+    $("agent-auth-lead").textContent = "No access policy is in effect.";
+    $("agent-auth-nopolicy").hidden = false;
+    $("agent-token-label").textContent = "Admin login, as user:password";
+    $("agent-token").placeholder = "user:password";
+    $("agent-token-note").textContent = "Typed here it stays on this page and is stored nowhere.";
+    return;
+  }
+  scheme = "bearer";
+  $("agent-auth-lead").textContent = "An agent signs in with a service token.";
+  const held = me.actions || {};
+  const mayCreate = me.operator || (held["users.edit"] && held["access.edit"]);
+  $(mayCreate ? "agent-auth-create" : "agent-auth-cannot").hidden = false;
+}
+
+async function sendJson(method, path, body) {
+  const response = await fetch(path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let data = null;
+  try { data = await response.json(); } catch { data = null; }
+  if (!response.ok) {
+    throw new Error((data && data.message) || `HTTP ${response.status}`);
+  }
+  return data;
+}
+
+async function createLogin() {
+  const user = $("agent-user").value.trim();
+  const message = $("agent-create-message");
+  if (!user) {
+    message.textContent = "Give the login a name.";
+    return;
+  }
+  $("agent-create").disabled = true;
+  message.textContent = "Creating...";
+  try {
+    const view = await sendJson("GET", "/admin/api/access");
+    if (!pageActive()) return;
+    const roles = (view.policy && view.policy.roles) || {};
+    if (!roles[DIAGNOSTICS_ROLE]) {
+      await sendJson("PUT", `/admin/api/access/roles/${DIAGNOSTICS_ROLE}`, { allow: DIAGNOSTICS_RULES });
+    }
+    const users = await sendJson("GET", "/admin/api/users");
+    const exists = (Array.isArray(users) ? users : users.users || [])
+      .some((entry) => (entry.username || entry.name) === user);
+    if (!exists) {
+      await sendJson("POST", "/admin/api/users", { username: user, service: true });
+    }
+    const assigned = ((view.policy && view.policy.users) || {})[user] || [];
+    if (!assigned.includes(DIAGNOSTICS_ROLE)) {
+      await sendJson("PUT", `/admin/api/access/users/${encodeURIComponent(user)}`,
+        { roles: [...assigned, DIAGNOSTICS_ROLE] });
+    }
+    // Limited to the one role, so the token stays read-only even if the
+    // user is given more roles later.
+    const created = await sendJson("POST", `/admin/api/users/${encodeURIComponent(user)}/tokens`, {
+      label: "MCP agent",
+      roles: [DIAGNOSTICS_ROLE],
+      expires_in_secs: Number($("agent-expiry").value),
+    });
+    if (!pageActive()) return;
+    $("agent-token").value = created.token;
+    message.textContent = `Created. ${user} signs in with the token below, limited to the diagnostics role.`;
+    renderPanel();
+  } catch (err) {
+    if (pageActive()) message.textContent = `Could not create the login: ${err.message}`;
+  } finally {
+    if (pageActive()) $("agent-create").disabled = false;
+  }
+}
+
+async function testConnection() {
+  const setup = currentSetup();
+  const message = $("agent-test-message");
+  if (setup.auth !== "none" && !setup.token) {
+    message.textContent = "Add a sign-in first.";
+    return;
+  }
+  message.textContent = "Calling...";
+  const headers = { "Content-Type": "application/json", "Accept": "application/json, text/event-stream" };
+  if (setup.auth === "bearer") headers.Authorization = `Bearer ${setup.token}`;
+  if (setup.auth === "basic") headers.Authorization = `Basic ${btoa(setup.token)}`;
+  const call = async (method, params) => {
+    // Without the dashboard's own cookie, so the result says what the
+    // agent's credentials can do, not what this browser session can.
+    const response = await fetch("/mcp", {
+      method: "POST",
+      headers,
+      credentials: "omit",
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    if (response.status === 401) throw new Error("the sign-in was refused");
+    const body = await response.json();
+    if (body.error) throw new Error(body.error.message);
+    return body.result;
+  };
+  try {
+    const hello = await call("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "fibril-dashboard", version: "1" } });
+    const listed = await call("tools/list", {});
+    const who = await call("tools/call", { name: "whoami", arguments: {} });
+    if (!pageActive()) return;
+    let caller = "";
+    try { caller = JSON.parse(who.content[0].text).data.caller; } catch { caller = ""; }
+    message.textContent = `Working: ${hello.serverInfo.title} ${hello.serverInfo.version} offers ${listed.tools.length} tools`
+      + (caller ? `, signed in as ${caller}.` : ".");
+  } catch (err) {
+    if (pageActive()) message.textContent = `Not working: ${err.message}.`;
+  }
+}
+
+async function load() {
+  $("agent-url").value = `${location.origin}/mcp`;
+  $("agent-tls-note").hidden = location.protocol === "https:" || !AUTH_ENABLED
+    || ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  renderTabs();
+  renderPanel();
+  let me = { operator: true, actions: [] };
+  let policy = null;
+  try {
+    me = await api("/admin/api/access/me");
+    const view = await api("/admin/api/access");
+    policy = view.policy;
+  } catch {
+    // Without access to the policy the page still shows the commands.
+  }
+  if (!pageActive()) return;
+  showAuthState(me, policy);
+  renderPanel();
+}
+
+$("agent-tabs").addEventListener("click", (event) => {
+  const tab = event.target.closest("[data-client]");
+  if (!tab) return;
+  activeClient = tab.dataset.client;
+  renderTabs();
+  renderPanel();
+});
+$("agent-panel").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-copy]");
+  if (button) copyText($(button.dataset.copy).textContent);
+});
+for (const id of ["agent-url", "agent-token"]) $(id).addEventListener("input", renderPanel);
+$("agent-inline").addEventListener("change", renderPanel);
+$("agent-create").addEventListener("click", createLogin);
+$("agent-test").addEventListener("click", testConnection);
+load();
+</script>
+{% endblock %}

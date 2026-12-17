@@ -3119,3 +3119,94 @@ html[data-theme="light"][data-flavor="carotene"] {
   color: var(--muted);
   font-size: 12.5px;
 }
+
+/* ---------------- agents page ---------------- */
+.agent-step {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.agent-line input[type="url"],
+.agent-line input[type="text"] {
+  flex: 1 1 320px;
+  min-width: 0;
+  font-family: var(--mono, ui-monospace, monospace);
+}
+
+.agent-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.agent-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 12px;
+}
+
+.agent-tab {
+  appearance: none;
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  padding: 7px 12px;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.agent-tab:hover {
+  color: var(--text);
+}
+
+.agent-tab.active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+.agent-tab:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: -2px;
+}
+
+.agent-step-text {
+  margin: 10px 0 6px;
+  color: var(--muted);
+}
+
+.agent-code {
+  position: relative;
+}
+
+.agent-code pre {
+  margin: 0;
+  padding: 12px 76px 12px 12px;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.agent-code .btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+}

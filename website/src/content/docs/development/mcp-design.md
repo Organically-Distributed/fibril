@@ -3,7 +3,10 @@ title: MCP server
 description: Design for a Model Context Protocol server that lets an agent diagnose a Fibril cluster, read its documentation and, later, take scoped actions.
 ---
 
-This is a proposed design. Nothing here is implemented yet. It expands the
+This design is partly implemented: the endpoint, the read tools over the
+admin API, the prompts, the stdio bridge and a dashboard page that sets a
+client up, see [connect an agent](/deployment/agents/). The differences from
+the text below are listed under [what is built](#what-is-built). It expands the
 roadmap entry
 [MCP server and agent integration](/roadmap/#mcp-server-and-agent-integration).
 Access goes through [access control](/development/access-control-design/), and
@@ -150,6 +153,39 @@ Each action first returns a preview of its effect, and applies only when
 called again with the preview's token, so an agent cannot change the cluster
 in one unconsidered step. Clients that support MCP elicitation show the
 preview to the person for confirmation.
+
+## What is built
+
+- `POST /mcp` on the admin listener and `fibrilctl mcp`, for protocol
+  revisions 2024-11-05 through 2026-07-28. Each request gets one JSON
+  response. There is no server-initiated stream and no session, so one
+  handler serves the handshake revisions and the stateless one.
+- A tool is a request to an admin API route, sent through the admin router
+  with the caller's credentials. This replaces "shared typed operations"
+  from step 1 below: the route is the shared operation, so the access
+  policy, token limits and listing filters apply with no second
+  implementation. The cost is that results have the admin API's shapes,
+  not ones designed for an agent.
+- Tools: `attention`, `cluster_overview`, `recent_history`,
+  `recent_activity`, `topology`, `list_queues`, `list_streams`,
+  `queue_internals`, `inspect_messages`, `connections`, `subscriptions`,
+  `recovery_status`, `settings`, `access_check`, `whoami`.
+  `queue_detail`, `stream_detail` and `replication_status` are covered by
+  the listing tools with a `topic` pattern. `node_performance` is
+  `recent_history`, limited to the 30 minutes held in memory.
+- Results carry the tool, the observation time, the dashboard address and
+  what was cut to fit 48 KiB. Listings are not sorted by what matters most,
+  and a node that does not answer is not reported as an explicit unknown.
+- Sign-in is the admin API's, plus a service token sent alone as a bearer
+  token. There is no built-in `diagnostics` role: the dashboard's Agents
+  page creates one with `view: **`, `cluster.view` and `settings.view`.
+- Payloads need `include_payload` and `read` on the topic. The server
+  setting `mcp.message_payloads` does not exist, since `read` already
+  decides it per topic and per login.
+- A call is recorded in the activity feed once per login and tool in five
+  minutes, not every time, because the feed holds 512 entries.
+- Not built: `compare_to_reference`, `config_sources`, the documentation
+  tools and resources, and actions.
 
 ## Implementation order
 

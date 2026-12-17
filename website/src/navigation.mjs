@@ -108,6 +108,10 @@ export const sidebar = [
         slug: "deployment/monitoring",
       },
       {
+        label: "Connect an agent (MCP)",
+        slug: "deployment/agents",
+      },
+      {
         label: "Failure modes",
         slug: "reliability/failure-modes",
       },

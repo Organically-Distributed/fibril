@@ -139,6 +139,18 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
 
 ### Added
 
+- MCP endpoint for agents. Every broker serves the Model Context Protocol at
+  `/mcp` on its admin listener: fifteen read-only tools over the admin API
+  (attention items, queues, streams, messages, topology, activity, settings,
+  access checks) and three diagnosis prompts. Each tool runs as the
+  signed-in user, so the access policy and token limits apply unchanged.
+  The dashboard's new Agents page creates a read-only login, shows the setup
+  command for each client with the address and token filled in, and tests
+  the connection. `fibrilctl mcp` bridges clients that only start a local
+  program. The admin API now also accepts a service token alone, as
+  `Authorization: Bearer <token>`. See
+  [connect an agent](https://fibril.sh/deployment/agents/).
+
 - Grafana dashboards and Prometheus alert rules under `deploy/monitoring`:
   overview, queues and streams, broker node, and replication and routing
   dashboards, five alert rules, and a compose example that runs a broker

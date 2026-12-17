@@ -10,6 +10,7 @@ use fibril_config::{NodeLayout, ServerConfig, node_layout, node_layout::LayoutOu
 use serde::{Deserialize, Serialize};
 
 mod access;
+mod mcp;
 mod tokens;
 
 #[derive(Debug, Parser)]
@@ -67,6 +68,9 @@ enum Command {
         #[command(subcommand)]
         command: access::AccessCommand,
     },
+    /// Run a stdio MCP server that forwards to the broker's /mcp endpoint,
+    /// for agent clients that start a local process.
+    Mcp(mcp::McpArgs),
     /// Cluster shared secret operations.
     Secret {
         #[command(subcommand)]
@@ -571,6 +575,24 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             if code != 0 {
                 std::process::exit(code);
             }
+        }
+        Command::Mcp(args) => {
+            let admin_addr = cli
+                .admin
+                .unwrap_or_else(|| connect_addr_for_bind(config.admin.listener.bind));
+            let default_url = format!("http://{admin_addr}/mcp");
+            if let Some(url) = &args.url {
+                mcp::check_url(url)?;
+            }
+            mcp::run(
+                args,
+                default_url,
+                mcp::Credentials::Basic {
+                    username: cli.username,
+                    password: cli.password,
+                },
+            )
+            .await?;
         }
         Command::Node { command } => match command {
             NodeCommand::Init(args) => {

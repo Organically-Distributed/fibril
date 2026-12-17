@@ -749,7 +749,9 @@ A few things to know:
 
 Broker users sign in to the admin API with their own name and password, or
 a [service token](#service-tokens) in place of the password, as basic auth
-or on the dashboard login page. They are admitted only while a
+or on the dashboard login page. A token can also be sent alone, as
+`Authorization: Bearer <token>`, which is how an
+[agent connects over MCP](/deployment/agents/). They are admitted only while a
 policy is in effect. Without one there is nothing to limit them, so the admin
 API stays with the configured login.
 

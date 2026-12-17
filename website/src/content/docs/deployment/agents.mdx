@@ -1,0 +1,307 @@
+---
+title: Connect an agent (MCP)
+description: Let a coding agent or AI assistant read a broker's state over the Model Context Protocol, with a read-only login and one command per client.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+Every broker serves a [Model Context Protocol](https://modelcontextprotocol.io)
+endpoint at `/mcp` on its admin listener. An agent connected to it reads what
+the dashboard shows: attention items, queues, replication, recent activity and
+settings. Asked "why is `billing.invoices` backing up?", it can look for
+itself.
+
+Every tool reads. Nothing an agent does through this endpoint changes the
+broker.
+
+## The short way
+
+Open the dashboard and go to **Agents** in the side menu. The page does three
+things:
+
+1. It creates a read-only login for the agent with one button.
+2. It shows the command for each client with the address and token already
+   filled in, ready to paste.
+3. It tests the connection from the page.
+
+The rest of this guide covers the same steps by hand.
+
+## Sign-in
+
+The endpoint is signed in to like the rest of the admin API. What applies
+depends on how the broker is set up:
+
+| Setup | What an agent sends |
+| --- | --- |
+| No admin login | Nothing. Anyone who can reach the admin port can read through the endpoint, so turn the login on before exposing the port |
+| Admin login and an [access policy](/deployment/access-control/) | A service token, as `Authorization: Bearer <token>` |
+| Admin login, no access policy | The admin login as basic credentials. Service tokens open the admin API only while a policy is in effect, since without one nothing limits them |
+
+With a policy in effect, give the agent its own service user with a role that
+can view and nothing more:
+
+```sh
+# A role that reads everything and changes nothing.
+fibrilctl access role set diagnostics --allow "view: **" --allow cluster.view --allow settings.view
+
+# A service user with that role, and a token limited to it.
+fibrilctl user add agent --service
+fibrilctl access assign agent diagnostics
+fibrilctl user token create agent --label "MCP agent" --role diagnostics
+```
+
+The last command prints the token once. `view` shows queues, their settings
+and message metadata. Message payloads need `read`, which this role leaves
+out: add `read: orders.**` to it for the queues whose payloads the agent may
+see.
+
+Whatever the agent's login may do on the admin API is what it may do here,
+and no more: each tool is a request to an admin API route, made as the
+signed-in user. A tool the user lacks the permission for answers with the
+permission that is missing.
+
+## Connect a client
+
+Replace the address with the broker's admin address, and `fbt_...` with the
+token. Without an admin login, leave the header out.
+
+<Tabs syncKey="agent-client">
+  <TabItem label="Claude Code">
+
+```sh
+claude mcp add --transport http fibril https://broker.example.com:8081/mcp \
+  --header "Authorization: Bearer fbt_..."
+```
+
+This adds the server to the current project. `--scope user` adds it to every
+project.
+
+  </TabItem>
+  <TabItem label="Cursor">
+
+Add to `~/.cursor/mcp.json`, or to `.cursor/mcp.json` in one project:
+
+```json
+{
+  "mcpServers": {
+    "fibril": {
+      "url": "https://broker.example.com:8081/mcp",
+      "headers": { "Authorization": "Bearer ${env:FIBRIL_TOKEN}" }
+    }
+  }
+}
+```
+
+`${env:FIBRIL_TOKEN}` reads the token from the environment Cursor was started
+in. The dashboard's Agents page also offers a one-click install link.
+
+  </TabItem>
+  <TabItem label="VS Code">
+
+```sh
+code --add-mcp '{"name":"fibril","type":"http","url":"https://broker.example.com:8081/mcp","headers":{"Authorization":"Bearer fbt_..."}}'
+```
+
+Or in one workspace, in `.vscode/mcp.json`, which can prompt for the token
+instead of storing it:
+
+```json
+{
+  "inputs": [
+    { "type": "promptString", "id": "fibril-token", "description": "Fibril token", "password": true }
+  ],
+  "servers": {
+    "fibril": {
+      "type": "http",
+      "url": "https://broker.example.com:8081/mcp",
+      "headers": { "Authorization": "Bearer ${input:fibril-token}" }
+    }
+  }
+}
+```
+
+  </TabItem>
+  <TabItem label="Codex">
+
+Add to `~/.codex/config.toml`, with the token in the `FIBRIL_TOKEN`
+environment variable:
+
+```toml
+[mcp_servers.fibril]
+url = "https://broker.example.com:8081/mcp"
+bearer_token_env_var = "FIBRIL_TOKEN"
+```
+
+  </TabItem>
+  <TabItem label="Gemini CLI">
+
+```sh
+gemini mcp add --transport http \
+  --header "Authorization: Bearer fbt_..." \
+  fibril https://broker.example.com:8081/mcp
+```
+
+  </TabItem>
+  <TabItem label="Windsurf">
+
+Open the MCP configuration from Cascade's settings and add:
+
+```json
+{
+  "mcpServers": {
+    "fibril": {
+      "serverUrl": "https://broker.example.com:8081/mcp",
+      "headers": { "Authorization": "Bearer ${env:FIBRIL_TOKEN}" }
+    }
+  }
+}
+```
+
+  </TabItem>
+  <TabItem label="Claude Desktop">
+
+Claude Desktop starts a local program, so it goes through the bridge in
+`fibrilctl`, which must be installed on the same machine. Open Settings,
+Developer, Edit Config, and add:
+
+```json
+{
+  "mcpServers": {
+    "fibril": {
+      "command": "fibrilctl",
+      "args": ["mcp", "--url", "https://broker.example.com:8081/mcp"],
+      "env": { "FIBRIL_TOKEN": "fbt_..." }
+    }
+  }
+}
+```
+
+Restart Claude Desktop to load it.
+
+  </TabItem>
+  <TabItem label="Other">
+
+A client that speaks MCP over Streamable HTTP needs the address and one
+header. Most accept this form:
+
+```json
+{
+  "mcpServers": {
+    "fibril": {
+      "type": "http",
+      "url": "https://broker.example.com:8081/mcp",
+      "headers": { "Authorization": "Bearer fbt_..." }
+    }
+  }
+}
+```
+
+A client that only starts a local program can use the bridge:
+
+```sh
+FIBRIL_TOKEN=fbt_... fibrilctl mcp --url https://broker.example.com:8081/mcp
+```
+
+To check the endpoint by hand:
+
+```sh
+curl -s https://broker.example.com:8081/mcp \
+  -H "Authorization: Bearer fbt_..." \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+  </TabItem>
+</Tabs>
+
+Client configuration formats change. When a snippet here no longer matches a
+client, its own MCP documentation is the reference: what it needs is always
+the address, the Streamable HTTP transport and the `Authorization` header.
+
+### The stdio bridge
+
+`fibrilctl mcp` is a local MCP server that passes each message to the
+broker's `/mcp` and each answer back. Use it when a client only starts local
+programs, cannot attach a header to a remote server, or cannot reach or trust
+the broker's address from where it runs.
+
+| Option | Meaning |
+| --- | --- |
+| `--url` | The endpoint, for example `https://broker:8081/mcp`. Defaults to `/mcp` on the configured admin address over plain HTTP |
+| `--token`, or `FIBRIL_TOKEN` | The service token. Prefer the environment variable, which keeps the token out of the process list |
+| `--ca-file` | PEM file with the CA that signed the broker's certificate |
+| `--username`, `--password` | The admin login, used when no token is given. These go before `mcp` |
+
+### TLS
+
+When the dashboard serves HTTPS from a CA the broker generated, a client has
+to trust that CA before it will connect. The CA is at
+`<data_dir>/node/tls/ca.pem`. Either add it to the trust store of the machine
+the agent runs on, or use the stdio bridge with `--ca-file`. Over plain HTTP
+a token can be read on the way, so keep that to a trusted network.
+
+## Tools
+
+| Tool | What it returns |
+| --- | --- |
+| `attention` | What the broker itself rates as needing an operator. The place to start |
+| `cluster_overview` | Message totals, connections, storage and disk use, memory and CPU |
+| `recent_history` | Throughput, backlog, connections and resources over the last 30 minutes |
+| `recent_activity` | The activity feed: changes with who made them, refusals, membership changes |
+| `topology` | Nodes, the coordination leader, partition owners and followers |
+| `list_queues` | Queues with ready and in-flight counts, settings and replication state |
+| `list_streams` | Streams with partitions, retention, subscribers and lag recoveries |
+| `queue_internals` | Storage-level state per queue partition |
+| `inspect_messages` | Messages in one queue partition: offset, state, attempts, headers |
+| `connections` | Open client connections |
+| `subscriptions` | Open subscriptions with prefetch and in-flight counts |
+| `recovery_status` | Quarantined partitions and the recovery policy |
+| `settings` | Runtime settings in effect and which are locked |
+| `access_check` | Whether a user may perform an action, and which rule decides |
+| `whoami` | Who the connection is signed in as and what it may do |
+
+The listing tools take a `topic` pattern in the
+[access policy syntax](/deployment/access-control/), such as `orders.**`.
+
+Three prompts give an agent a starting procedure: `diagnose_queue` for a
+queue that is slow or stuck, `diagnose_node` for a broker's health, and
+`explain_attention` for the raised attention items.
+
+### What a result looks like
+
+Each result is JSON with the tool's name, when it was observed, the data, and
+the address of the dashboard page showing the same thing, so a person can
+check the agent's reading.
+
+Results are capped at 48 KiB. A longer listing is cut, and the result says
+which list was cut and how many entries it had, so the agent knows to narrow
+the request. Message payloads are left out unless the call asks for them and
+the login holds `read` on the topic.
+
+## What is recorded
+
+A tool call is written to the [activity feed](/deployment/access-control/)
+under the login that made it, as `mcp_call` with the tool's name. Repeats of
+the same tool by the same login within five minutes are not listed again:
+an agent calls tools in bursts, and the feed holds a few hundred entries.
+
+Revoking the token ends the agent's access on its next request:
+
+```sh
+fibrilctl user token list agent
+fibrilctl user token revoke agent <id>
+```
+
+## Limits
+
+- The endpoint answers for the broker it runs on. In a cluster, listings
+  show that broker's view, as the dashboard does.
+- Trends cover the last 30 minutes and start empty after a restart.
+- The documentation is not served through the endpoint yet, and there are no
+  tools that change anything.
+- Supported protocol revisions are 2024-11-05 through 2026-07-28, over
+  Streamable HTTP with one JSON response per request. The endpoint opens no
+  server-initiated stream and keeps no session.
+
+The design and what is planned beyond this are in the
+[MCP server design](/development/mcp-design/).

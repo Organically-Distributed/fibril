@@ -91,12 +91,13 @@ concrete deployment use case. The design is in
 
 ### MCP server and agent integration
 
-Add a Model Context Protocol (MCP) server for structured, read-only inspection of
-queues, replication, recovery evidence and settings adoption. Return bounded
-results with observation times, explicit unknowns and links to relevant dashboard
-views. Reuse typed operations, validation and authorization across the dashboard,
-CLI and MCP interface, with shared diagnostic definitions. The proposed design
-is [MCP server](/development/mcp-design/).
+A Model Context Protocol (MCP) endpoint serves read-only inspection of queues,
+replication, recovery state, activity and settings, with a dashboard page that
+sets a client up, see [connect an agent](/deployment/agents/). Remaining from
+the [MCP design](/development/mcp-design/): the documentation of the running
+version as tools and resources, results shaped and sorted for an agent with
+explicit unknowns for nodes that do not answer, cluster-wide answers from one
+endpoint, and comparison against reference performance.
 
 Extend the interface with scoped, audited administrative actions after the
 read-only surface is validated. Explore Python and TypeScript integrations for

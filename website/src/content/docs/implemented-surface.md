@@ -475,6 +475,11 @@ See also: [admin dashboard](/admin-dashboard/).
 | Quarantine banner and repair | Implemented | Global banner, `/admin/api/quarantine`, repair endpoint, `/readyz` |
 | Prometheus metrics endpoint | Implemented | `GET /metrics` on the same listener and auth, see [Metrics Export](#metrics-export) |
 | Basic admin auth | Implemented | Login, logout, session cookie, auth-disabled mode |
+| MCP endpoint | Implemented | `POST /mcp` on the admin listener, Streamable HTTP with one JSON response per request, protocol revisions 2024-11-05 through 2026-07-28. Fifteen read-only tools and three prompts, each tool a request to an admin API route as the signed-in user. Results capped at 48 KiB with what was cut reported. See [connect an agent](/deployment/agents/) |
+| Agents page | Implemented | Creates a read-only service login, shows per-client setup commands with the address and token filled in, and tests the connection |
+| `fibrilctl mcp` | Implemented | Stdio MCP server that forwards to a broker's `/mcp`, for clients that only start a local program |
+| Bearer sign-in on the admin API | Implemented | `Authorization: Bearer <service token>` identifies the token's user, while a policy is in effect |
+| MCP documentation tools, performance comparison, actions | Planned | See the [MCP design](/development/mcp-design/) |
 | Fine-grained admin roles | Implemented | Each admin route asks for one action from the access policy, see [access control](/deployment/access-control/) |
 
 Conditions and limits:

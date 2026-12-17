@@ -229,6 +229,15 @@ pub fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
     Some((user.to_string(), pass.to_string()))
 }
 
+/// The token of an `Authorization: Bearer` header. Clients that can send one
+/// header but not a user name with it, as MCP clients do, sign in this way
+/// with a service token.
+pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get("authorization")?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()).then_some(token.trim())
+}
+
 /// Whether the credentials are the configured admin login.
 pub async fn verify_operator(auth: &StaticAuthHandler, username: &str, password: &str) -> bool {
     auth.verify(username, password).await

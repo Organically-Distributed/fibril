@@ -3,6 +3,7 @@ mod audit;
 mod auth;
 mod events;
 mod history;
+mod mcp;
 mod metrics_route;
 pub mod prometheus;
 mod routes;
