@@ -493,6 +493,9 @@ See also: [monitoring](/deployment/monitoring/).
 | Prometheus `/metrics` endpoint | Implemented | Admin listener, text exposition format, behind admin basic auth and admin HTTPS when enabled |
 | Node-level families | Implemented | Broker message totals, storage operation totals, transport and session-resume counters, open connection/subscription gauges, recovery quarantine gauge and counter, replication worker summary |
 | Per-channel series | Implemented | Queue ready/inflight, stream subscriptions and lag evictions, follower next offsets (one queue log offset, or stream record and cursor-event offsets) - materialized channels only, gated by `admin.metrics_per_channel` (default on) |
+| Process, disk and attention series | Implemented | `fibril_build_info`, process start time, memory and CPU, free and total bytes of the data directory's filesystem, and `fibril_attention_items{kind,severity}` with every rule present at zero |
+| Grafana dashboards and alert rules | Implemented | `deploy/monitoring`: four dashboards, five alert rules, a compose example, and a test that fails when a preset names a metric the broker does not export, see [dashboards and alerts](/deployment/monitoring/#dashboards-and-alerts) |
+| Latency and fsync histograms | Planned | Not exported yet, so the dashboards have no latency panels |
 | OpenTelemetry export | Planned | Separate later item, not part of the Prometheus endpoint |
 
 Conditions and limits:

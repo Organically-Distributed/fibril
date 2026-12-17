@@ -38,6 +38,23 @@ pub struct AttentionItem {
     pub action_href: &'static str,
 }
 
+/// Every rule id with the severities it can raise. The metrics endpoint
+/// exports a series for each pair, at zero while nothing is raised, so an
+/// alert on one of them has a series to watch from the first scrape and
+/// resolves by returning to zero, not by the series disappearing.
+pub(crate) const KINDS: &[(&str, &[&str])] = &[
+    ("quarantined", &["critical"]),
+    ("no_live_public_broker", &["critical"]),
+    ("disk_low", &["critical", "warning"]),
+    ("cert_expiring", &["critical", "warning"]),
+    ("no_consumer", &["warning"]),
+    ("backlog_rising", &["warning"]),
+    ("replication_stalled", &["warning"]),
+    ("queue_state_error", &["warning"]),
+    ("settings_load", &["warning"]),
+    ("draining", &["warning"]),
+];
+
 fn severity_rank(severity: &str) -> u8 {
     match severity {
         "critical" => 0,
@@ -383,6 +400,25 @@ pub(crate) async fn attention_payload(server: &AdminServer) -> AttentionResponse
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rule added without a `KINDS` entry would raise items the metrics
+    /// endpoint never zero-fills, so the list is held to the rule ids that
+    /// appear in this file.
+    #[test]
+    fn kinds_lists_every_rule_id() {
+        let source = include_str!("attention.rs");
+        let rules = source.split("#[cfg(test)]").next().unwrap();
+        let mut in_rules: Vec<&str> = rules
+            .split("kind: \"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        in_rules.sort_unstable();
+        in_rules.dedup();
+        let mut listed: Vec<&str> = KINDS.iter().map(|(kind, _)| *kind).collect();
+        listed.sort_unstable();
+        assert_eq!(in_rules, listed);
+    }
 
     #[test]
     fn growth_heuristic_ignores_noise_and_flags_real_growth() {

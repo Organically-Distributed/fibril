@@ -2159,7 +2159,12 @@ mod tests {
             let (name_part, value) = line.rsplit_once(' ').expect("sample line has a value");
             assert!(value.parse::<f64>().is_ok(), "bad value in line: {line}");
             let name = name_part.split('{').next().unwrap();
-            assert!(name.starts_with("fibril_"), "bad name in line: {line}");
+            // The two `process_` series keep the names Prometheus client
+            // libraries use, so stock dashboards and alerts find them.
+            assert!(
+                name.starts_with("fibril_") || name.starts_with("process_"),
+                "bad name in line: {line}"
+            );
         }
     }
 

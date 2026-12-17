@@ -1,0 +1,74 @@
+# Alert rules for Fibril brokers.
+#
+# The broker judges most conditions itself and reports them as attention
+# items, exported as fibril_attention_items{kind, severity}. Two rules cover
+# all of them, so a rule added in the broker alerts without an edit here.
+# The remaining rules cover what a broker cannot report about itself.
+#
+# Each alert links to the documentation section that explains it.
+
+groups:
+  - name: fibril
+    rules:
+      - alert: FibrilBrokerDown
+        expr: up{job="fibril"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Broker {{ $labels.instance }} is not answering scrapes"
+          description: >-
+            Prometheus has not reached the admin listener of
+            {{ $labels.instance }} for a minute. The broker is down, cut off,
+            or refusing the scrape credentials.
+          runbook_url: https://fibril.sh/deployment/monitoring/#fibrilbrokerdown
+
+      - alert: FibrilBrokerRestarting
+        expr: changes(process_start_time_seconds{job="fibril"}[15m]) > 2
+        labels:
+          severity: warning
+        annotations:
+          summary: "Broker {{ $labels.instance }} restarted {{ $value }} times in 15 minutes"
+          description: >-
+            Repeated restarts usually mean a crash loop or an orchestrator
+            killing the process, for example on a memory limit.
+          runbook_url: https://fibril.sh/deployment/monitoring/#fibrilbrokerrestarting
+
+      - alert: FibrilAttentionCritical
+        expr: sum by (instance, kind) (fibril_attention_items{job="fibril", severity="critical"}) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.kind }} on {{ $labels.instance }}"
+          description: >-
+            The broker reports {{ $value }} critical attention item(s) of kind
+            {{ $labels.kind }}. Its dashboard names the subject of each and
+            links to where it is resolved.
+          runbook_url: https://fibril.sh/deployment/monitoring/#attention-kinds
+
+      - alert: FibrilAttentionWarning
+        expr: sum by (instance, kind) (fibril_attention_items{job="fibril", severity="warning"}) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.kind }} on {{ $labels.instance }}"
+          description: >-
+            The broker has reported {{ $value }} warning(s) of kind
+            {{ $labels.kind }} for 15 minutes. Its dashboard names the subject
+            of each and links to where it is resolved.
+          runbook_url: https://fibril.sh/deployment/monitoring/#attention-kinds
+
+      - alert: FibrilVersionsDiffer
+        expr: count(count by (version) (fibril_build_info{job="fibril"})) > 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Brokers are running different versions"
+          description: >-
+            All brokers of a cluster must run the same version. More than one
+            has been reported for 30 minutes, which points at an unfinished
+            upgrade.
+          runbook_url: https://fibril.sh/deployment/monitoring/#fibrilversionsdiffer

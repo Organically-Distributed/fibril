@@ -932,6 +932,7 @@ impl SystemStats {
             return SystemSnapshot {
                 rss_mb: 0.,
                 cpu: 0.,
+                start_time_secs: 0,
             };
         };
         self.sys.write().refresh_processes_specifics(
@@ -940,14 +941,22 @@ impl SystemStats {
             process_stats_refresh_kind(),
         );
         let sys = self.sys.read();
-        let (rss_mb, cpu) = if let Some(p) = sys.process(pid) {
+        let (rss_mb, cpu, start_time_secs) = if let Some(p) = sys.process(pid) {
             // sysinfo reports bytes; publish true megabytes.
-            (p.memory() as f64 / (1024.0 * 1024.0), p.cpu_usage())
+            (
+                p.memory() as f64 / (1024.0 * 1024.0),
+                p.cpu_usage(),
+                p.start_time(),
+            )
         } else {
-            (0., 0.)
+            (0., 0., 0)
         };
 
-        SystemSnapshot { rss_mb, cpu }
+        SystemSnapshot {
+            rss_mb,
+            cpu,
+            start_time_secs,
+        }
     }
 }
 
@@ -959,6 +968,9 @@ fn process_stats_refresh_kind() -> ProcessRefreshKind {
 pub struct SystemSnapshot {
     pub rss_mb: f64,
     pub cpu: f32,
+    /// When the process started, in seconds since the Unix epoch. Zero when
+    /// the platform does not report it.
+    pub start_time_secs: u64,
 }
 
 #[derive(Clone)]

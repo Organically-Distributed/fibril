@@ -279,8 +279,9 @@ when reducing repeated reads or changing comparison scheduling.
 - Add OpenTelemetry export.
 - Repeat the headline benchmarks with brokers on separate hosts and on network
   block storage, and lead with a confirmed-publish rate.
-- Ship Grafana dashboards and alert rules, and add latency, fsync, process and
-  disk metrics. The proposed design is
+- Grafana dashboards and alert rules ship under `deploy/monitoring`. Add
+  latency and fsync histograms and a replication lag gauge, then the panels
+  and a three-node compose example that depend on them. The design is
   [monitoring presets and history](/development/monitoring-design/).
 - Keep operational history across restarts. The dashboard series (30 minutes),
   the activity feed (512 entries) and the recovery timelines are held in memory
@@ -307,9 +308,10 @@ and should ship with a tested example.
   - State the rolling-update rules while all nodes must run one version.
   An operator follows the scale-up, scale-down and mixed-version upgrade
   workflows, since those are what it would automate.
-- **Prometheus and Grafana.** Dashboards and alert rules are tracked under
-  performance and observability. Document scraping `/metrics` with a service
-  token in place of a password.
+- **Prometheus and Grafana.** Dashboards and alert rules ship under
+  `deploy/monitoring`, and the monitoring guide covers scraping with a
+  service token. Remaining work is tracked under performance and
+  observability.
 - **Trace context.** Define a `traceparent` user header convention. Add client
   helpers that inject it on publish and continue the trace on delivery,
   following the OpenTelemetry messaging conventions. This is separate from

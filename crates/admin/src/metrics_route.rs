@@ -27,6 +27,8 @@ pub async fn metrics(
     .await?;
 
     let mut families = node_families(&server);
+    families.extend(process_families(&server));
+    families.push(attention_family(&server).await);
     families.extend(forward_families(&server, server.config.metrics_per_channel));
     families.extend(replication_families(
         &server,
@@ -185,6 +187,89 @@ fn node_families(server: &AdminServer) -> Vec<MetricFamily> {
             recovery.quarantines_total,
         ),
     ]
+}
+
+/// Process and disk families: what version runs, since when, and how much
+/// memory, processor and disk it has. `process_start_time_seconds` and
+/// `process_resident_memory_bytes` use the names Prometheus client libraries
+/// export, so stock dashboards and restart alerts work unchanged.
+fn process_families(server: &AdminServer) -> Vec<MetricFamily> {
+    let system = server.metrics.system().snapshot();
+    let gauge = |name, help, value: f64| MetricFamily::scalar(name, help, MetricKind::Gauge, value);
+    let mut families = vec![
+        MetricFamily {
+            name: "fibril_build_info",
+            help: "Always 1. The version label names the running broker version.",
+            kind: MetricKind::Gauge,
+            samples: vec![Sample::labeled(
+                vec![("version", env!("CARGO_PKG_VERSION").to_string())],
+                1.0,
+            )],
+        },
+        gauge(
+            "process_resident_memory_bytes",
+            "Resident memory of the broker process.",
+            system.rss_mb * 1024.0 * 1024.0,
+        ),
+        gauge(
+            "fibril_process_cpu_percent",
+            "Processor use of the broker process, where 100 is one core.",
+            f64::from(system.cpu),
+        ),
+    ];
+    if system.start_time_secs > 0 {
+        families.push(gauge(
+            "process_start_time_seconds",
+            "Start time of the broker process, in seconds since the Unix epoch.",
+            system.start_time_secs as f64,
+        ));
+    }
+    if let Some(config) = &server.startup_config {
+        let path = std::path::Path::new(&config.data_dir);
+        if let (Ok(free), Ok(total)) = (fs2::available_space(path), fs2::total_space(path)) {
+            families.push(gauge(
+                "fibril_disk_free_bytes",
+                "Free bytes on the filesystem holding the data directory.",
+                free as f64,
+            ));
+            families.push(gauge(
+                "fibril_disk_total_bytes",
+                "Size of the filesystem holding the data directory.",
+                total as f64,
+            ));
+        }
+    }
+    families
+}
+
+/// Raised attention items by rule and severity. This is the one source for
+/// alerting: the broker already decides what needs an operator, so an alert
+/// rule per severity covers every rule, including ones added later.
+async fn attention_family(server: &AdminServer) -> MetricFamily {
+    let raised = crate::attention::attention_payload(server).await.items;
+    let samples = crate::attention::KINDS
+        .iter()
+        .flat_map(|(kind, severities)| severities.iter().map(move |severity| (*kind, *severity)))
+        .map(|(kind, severity)| {
+            let count = raised
+                .iter()
+                .filter(|item| item.kind == kind && item.severity == severity)
+                .count();
+            Sample::labeled(
+                vec![
+                    ("kind", kind.to_string()),
+                    ("severity", severity.to_string()),
+                ],
+                count as f64,
+            )
+        })
+        .collect();
+    MetricFamily {
+        name: "fibril_attention_items",
+        help: "Raised attention items, by rule and severity.",
+        kind: MetricKind::Gauge,
+        samples,
+    }
 }
 
 /// Forwarding families. The gateway side counts upstream sessions, requests,

@@ -1,0 +1,61 @@
+# One Fibril broker with Prometheus and Grafana, provisioned with the
+# dashboards and alert rules in this directory. For trying the presets
+# locally:
+#
+#   docker compose -f deploy/monitoring/compose.yaml up
+#
+# Then open:
+#
+#   http://localhost:3000   Grafana, dashboards under the Fibril folder
+#   http://localhost:9090   Prometheus, alert rules under Alerts
+#   http://localhost:8081   the broker's own dashboard
+#
+# Grafana runs with anonymous admin access, which suits a local trial only.
+# Stop it and remove the data with:
+#
+#   docker compose -f deploy/monitoring/compose.yaml down -v
+
+services:
+  broker:
+    image: ghcr.io/organically-distributed/fibril-server:main
+    pull_policy: always
+    restart: unless-stopped
+    ports:
+      - "9876:9876"   # client connections
+      - "8081:8081"   # admin dashboard and /metrics
+    environment:
+      FIBRIL_BROKER_BIND: 0.0.0.0:9876
+      FIBRIL_ADMIN_BIND: 0.0.0.0:8081
+    volumes:
+      - broker-data:/app/server_data
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/fibril-alerts.yml:/etc/prometheus/fibril-alerts.yml:ro
+      - prometheus-data:/prometheus
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    ports:
+      - "3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards/fibril:ro
+      - grafana-data:/var/lib/grafana
+
+volumes:
+  broker-data:
+  prometheus-data:
+  grafana-data:

@@ -3,8 +3,14 @@ title: Monitoring presets and history
 description: Design for ready-made Grafana dashboards and Prometheus alert rules, the metrics they need, and telemetry history that survives restarts.
 ---
 
-This is a proposed design. Nothing here is implemented yet. Current exports
-are described in [monitoring](/deployment/monitoring/). The
+This design is partly implemented. The Grafana dashboards, the alert rules,
+the compose example, the test that keeps them correct, and the attention,
+process and disk metrics exist, see
+[dashboards and alerts](/deployment/monitoring/#dashboards-and-alerts). The
+latency and fsync histograms, the replication lag gauge, persistent history
+and attention notes are not built. The compose example runs one broker, not
+a cluster. Current exports are described in
+[monitoring](/deployment/monitoring/). The
 [MCP server](/development/mcp-design/) uses the history described here.
 
 ## Problem
@@ -118,10 +124,10 @@ snoozed items.
 
 ## Implementation order
 
-1. `fibril_attention_items`, process metrics and the disk gauges.
+1. `fibril_attention_items`, process metrics and the disk gauges (done).
 2. Latency and fsync histograms.
 3. Grafana dashboards, alert rules, the metric reference test and the
-   compose example.
+   compose example (done, without the panels that need step 2).
 4. The telemetry log with downsampling, then the dashboard and activity feed
    reading from it.
 5. Attention notes and snoozing.

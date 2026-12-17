@@ -90,6 +90,14 @@ async fn metrics_scrape_reflects_broker_traffic_and_channels() {
     // A standalone broker never forwards, but the families are always there.
     assert_eq!(sample_value(&body, "fibril_forward_upstream_sessions"), 0.0);
     assert_eq!(sample_value(&body, "fibril_forwarded_sessions"), 0.0);
+    // Process, disk and attention series are present from the first scrape.
+    assert!(body.contains("fibril_build_info{version=\""), "{body}");
+    assert!(sample_value(&body, "process_resident_memory_bytes") > 0.0);
+    assert!(sample_value(&body, "fibril_disk_total_bytes") > 0.0);
+    assert!(
+        body.contains(r#"fibril_attention_items{kind="quarantined",severity="critical"} 0"#),
+        "{body}"
+    );
     assert!(
         body.contains(r#"fibril_forward_requests_total{op="publish",outcome="504"} 0"#),
         "{body}"

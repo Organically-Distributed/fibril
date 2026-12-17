@@ -139,6 +139,17 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
 
 ### Added
 
+- Grafana dashboards and Prometheus alert rules under `deploy/monitoring`:
+  overview, queues and streams, broker node, and replication and routing
+  dashboards, five alert rules, and a compose example that runs a broker
+  with Prometheus and Grafana provisioned. New series back them:
+  `fibril_attention_items{kind,severity}` for every attention rule,
+  `fibril_build_info`, `process_start_time_seconds`,
+  `process_resident_memory_bytes`, `fibril_process_cpu_percent`,
+  `fibril_disk_free_bytes` and `fibril_disk_total_bytes`. A test fails when
+  a preset names a metric the broker does not export. See the
+  [monitoring guide](https://fibril.sh/deployment/monitoring/#dashboards-and-alerts).
+
 - Access control policy, first part. The new `fibril-access` crate holds the
   policy model from the [access control design](https://fibril.sh/development/access-control-design/):
   roles with allow and deny rules, dotted resource patterns with `*` and `**`,

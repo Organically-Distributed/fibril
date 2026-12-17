@@ -17,14 +17,19 @@ scraping every few seconds does not affect broker throughput.
 
 For immediate operational inspection, the dashboard combines throughput, backlog and resource history. This example uses sample data; Prometheus remains the durable monitoring history.
 
-Ready-made Grafana dashboards, alert rules and history that survives restarts are
-proposed in [monitoring presets and history](/development/monitoring-design/).
+Ready-made Grafana dashboards and Prometheus alert rules ship with the
+repository, see [dashboards and alerts](#dashboards-and-alerts). History that
+survives restarts is proposed in
+[monitoring presets and history](/development/monitoring-design/).
 
 <DashboardDemo view="overview" title="Broker health and recent activity" />
 
 ## Naming and semantics
 
 Metrics are named `fibril_<subsystem>_<name>`, with `_total` on counters.
+The exceptions are `process_start_time_seconds` and
+`process_resident_memory_bytes`, which keep the names Prometheus client
+libraries use so that stock dashboards and alerts find them.
 Counters are process-lifetime monotonic and reset when the broker restarts,
 which is standard Prometheus counter semantics - use `rate()` and friends
 rather than reading raw values. Labels only ever carry channel identity
@@ -47,6 +52,14 @@ Node-level aggregates, always present:
   the reconnect-grace counters, and
   `fibril_tcp_reconcile_outcomes_total{outcome=...}` for how resumed
   subscriptions reconciled.
+- Process and disk: `fibril_build_info{version}` (always 1),
+  `process_start_time_seconds`, `process_resident_memory_bytes`,
+  `fibril_process_cpu_percent` (100 is one core), and
+  `fibril_disk_free_bytes` and `fibril_disk_total_bytes` for the filesystem
+  holding the data directory.
+- Attention items: `fibril_attention_items{kind,severity}`, the number of
+  raised items of each [attention kind](#attention-kinds). Every kind is
+  always present, at zero when nothing is raised.
 - Recovery health: `fibril_recovery_quarantined` (a gauge - anything above
   zero means a partition is parked awaiting
   [repair](/reliability/recovery-quarantine/)) and
@@ -113,6 +126,113 @@ scrape_configs:
 In a cluster, scrape every broker: each node exports its own view (the
 partitions it owns and follows), and aggregation across nodes is a query
 concern.
+
+With an [access policy](/deployment/access-control/) in effect, a scrape
+needs `cluster.view`. A service user with a token keeps the admin password
+out of the Prometheus configuration: the user name goes in `username` and
+the token in the password file.
+
+```sh
+fibrilctl user add prometheus --service
+fibrilctl user token create prometheus --label scrape > /etc/prometheus/fibril-token
+```
+
+Give the user a role that allows `cluster.view` and nothing else.
+
+## Dashboards and alerts
+
+The repository's [`deploy/monitoring`](https://github.com/Organically-Distributed/fibril/tree/main/deploy/monitoring)
+directory holds presets built on the metrics above:
+
+| File | What it is |
+| --- | --- |
+| `grafana/dashboards/fibril-overview.json` | Health, message rates, backlog and resources across brokers |
+| `grafana/dashboards/fibril-queues.json` | Backlog and in-flight messages per queue and partition, stream subscribers |
+| `grafana/dashboards/fibril-node.json` | Process, disk, storage operations and client transport per broker |
+| `grafana/dashboards/fibril-replication.json` | Follower progress, quarantine and forwarding to private brokers |
+| `prometheus/fibril-alerts.yml` | Alert rules |
+| `compose.yaml` | One broker with Prometheus and Grafana, provisioned with all of the above |
+
+To try them locally:
+
+```sh
+docker compose -f deploy/monitoring/compose.yaml up
+```
+
+Grafana is then at `http://localhost:3000` with the dashboards under the
+Fibril folder, and Prometheus at `http://localhost:9090`.
+
+To use them with an existing setup:
+
+- **Grafana.** Import each JSON file under Dashboards, New, Import, and pick
+  the Prometheus data source when asked. Or provision them: copy
+  `grafana/provisioning/dashboards/fibril.yml` and point its `path` at the
+  directory holding the JSON files.
+- **Prometheus.** Add `fibril-alerts.yml` under `rule_files`. The rules
+  expect the scrape job to be named `fibril`. With another name, replace
+  `job="fibril"` in the file.
+
+Each dashboard has a Job and a Broker selector at the top. The queue
+dashboard needs per-channel metrics, which are on by default. Latency and
+fsync panels are not included yet: the broker does not export those
+distributions.
+
+A test in the admin crate reads every dashboard and rule file and fails
+when one refers to a metric the broker does not export, so a renamed metric
+cannot leave a panel empty unnoticed.
+
+### Alerts
+
+The broker judges most conditions itself, as the attention items on its
+dashboard. Two rules forward all of them, and three cover what a broker
+cannot report about itself.
+
+| Alert | Fires when | Severity |
+| --- | --- | --- |
+| `FibrilAttentionCritical` | A critical attention item has been raised for a minute | critical |
+| `FibrilAttentionWarning` | A warning has been raised for 15 minutes | warning |
+| `FibrilBrokerDown` | A broker has not answered scrapes for a minute | critical |
+| `FibrilBrokerRestarting` | A broker restarted more than twice in 15 minutes | warning |
+| `FibrilVersionsDiffer` | Brokers have reported different versions for 30 minutes | warning |
+
+#### FibrilBrokerDown
+
+Prometheus cannot reach the broker's admin listener. Check that the process
+runs and that the listener is reachable from Prometheus. A scrape that is
+refused also counts: after enabling admin auth or an access policy, the
+scrape needs credentials with `cluster.view`. What clients see while a
+broker is down is described under
+[failure modes](/reliability/failure-modes/).
+
+#### FibrilBrokerRestarting
+
+The process keeps starting again. Look at the broker's log for the reason
+it exits, and at the orchestrator for a memory limit or a failing probe.
+Each restart of an owner sends its partitions through recovery.
+
+#### FibrilVersionsDiffer
+
+All brokers of a cluster must run the same version. During an upgrade this
+alert is expected for a short while. If it stays, a node was left behind.
+
+### Attention kinds
+
+`fibril_attention_items` and the two attention alerts carry the kind of the
+raised item. The broker's own dashboard names the subject of each item and
+links to the page where it is resolved.
+
+| Kind | Severity | Meaning |
+| --- | --- | --- |
+| `quarantined` | critical | A partition is parked by recovery and waits for a repair decision, see [recovery quarantine](/reliability/recovery-quarantine/) |
+| `no_live_public_broker` | critical | Private brokers have no live public broker to forward for them, so clients have no route to their partitions |
+| `disk_low` | warning under 10% free, critical under 3% | The filesystem holding the data directory is running out of room |
+| `no_consumer` | warning | A queue holds messages and no consumer is subscribed |
+| `backlog_rising` | warning | A queue's backlog keeps growing: consumers are behind |
+| `replication_stalled` | warning | A follower has stopped making progress |
+| `queue_state_error` | warning | A queue's state reports an error short of quarantine |
+| `cert_expiring` | warning, critical once expired | A served certificate is within 30 days of expiring |
+| `settings_load` | warning | A settings document failed to load and defaults are in use |
+| `draining` | warning | The broker is draining and waits for a restart |
 
 ## Health endpoints
 
