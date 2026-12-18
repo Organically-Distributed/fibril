@@ -45,6 +45,12 @@ export default defineConfig({
     // unset and lets its Markdown pipeline default to on, but the MDX
     // integration reads the unset value as off, and tables in .mdx pages
     // then render as running text.
+    //
+    // Astro 6 reports gfm and the plugin lists here as deprecated in favor
+    // of `processor: unified({...})`. The installed @astrojs/mdx (5.x) reads
+    // only these fields and ignores a processor, so moving to the new form
+    // would take GFM and both plugins away from every .mdx page. Move them
+    // together with the upgrade to an @astrojs/mdx that reads the processor.
     gfm: true,
     remarkPlugins: [remarkRepoLinks],
     rehypePlugins: [rehypeWrapTables],
