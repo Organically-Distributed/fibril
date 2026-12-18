@@ -6268,7 +6268,10 @@ async fn broker_shutdown_stops_spawned_follower_worker() {
         .unwrap();
 
     peer.wait_for_read().await;
-    tokio::time::timeout(Duration::from_secs(1), follower.shutdown())
+    // "Promptly" is against the worker's 60 s poll: shutdown must cancel the
+    // blocked read, not wait it out. The bound leaves room for a loaded
+    // machine, where a one second bound failed with the worker long gone.
+    tokio::time::timeout(Duration::from_secs(10), follower.shutdown())
         .await
         .expect("broker shutdown should stop spawned follower workers promptly");
     assert!(!follower.has_follower_replication_worker(topic, Partition::new(0), Some("workers")));
@@ -6438,6 +6441,12 @@ async fn follower_worker_loop_supervisor_starts_only_once() {
     follower.shutdown().await;
 }
 
+/// How long a step that should take milliseconds may take before a test
+/// calls it stuck. The workers under test poll every 60 s, so anything well
+/// under that still proves they were woken or cancelled, and a full test run
+/// on a busy machine overran a two second bound.
+const LOADED_MACHINE_BOUND: Duration = Duration::from_secs(10);
+
 #[tokio::test]
 async fn assignment_watcher_can_start_and_stop_follower_replication_loop() {
     let coordination = Arc::new(StaticCoordination::new(
@@ -6465,7 +6474,7 @@ async fn assignment_watcher_can_start_and_stop_follower_replication_loop() {
         2,
     ));
 
-    tokio::time::timeout(Duration::from_secs(2), peer.wait_for_read())
+    tokio::time::timeout(LOADED_MACHINE_BOUND, peer.wait_for_read())
         .await
         .expect("assignment watcher should start follower replication loop");
     assert!(broker.has_follower_replication_worker(
@@ -6475,7 +6484,7 @@ async fn assignment_watcher_can_start_and_stop_follower_replication_loop() {
     ));
 
     coordination.update_snapshot(coordination_snapshot(Vec::new(), 3));
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(LOADED_MACHINE_BOUND, async {
         loop {
             if !broker.has_follower_replication_worker(
                 "watched-replicated",
