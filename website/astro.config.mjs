@@ -41,6 +41,11 @@ export default defineConfig({
     }),
   ],
   markdown: {
+    // Stated because MDX pages do not get it otherwise. Astro leaves this
+    // unset and lets its Markdown pipeline default to on, but the MDX
+    // integration reads the unset value as off, and tables in .mdx pages
+    // then render as running text.
+    gfm: true,
     remarkPlugins: [remarkRepoLinks],
     rehypePlugins: [rehypeWrapTables],
   },
