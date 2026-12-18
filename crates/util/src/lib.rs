@@ -112,7 +112,29 @@ mod tests {
 }
 
 #[cfg(feature = "server")]
-static LOG_GUARD: std::sync::OnceLock<non_blocking::WorkerGuard> = std::sync::OnceLock::new();
+// Logs are written by a background thread, and this guard is what flushes
+// them. Held in a slot that can be emptied, so that a process about to exit
+// can drop it, see `flush_logs`.
+static LOG_GUARD: std::sync::Mutex<Option<non_blocking::WorkerGuard>> =
+    std::sync::Mutex::new(None);
+
+fn keep_log_guard(guard: non_blocking::WorkerGuard) {
+    let mut slot = LOG_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(slot.is_none(), "Tracing already initialized");
+    *slot = Some(guard);
+}
+
+/// Write out everything logged so far. Call once, right before the process
+/// exits: the lines logged last are the ones describing why and how it
+/// stopped, and without this they can be lost with the background writer.
+/// Nothing logged afterwards is written.
+pub fn flush_logs() {
+    let guard = LOG_GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    drop(guard);
+}
 
 #[cfg(feature = "server")]
 pub fn init_tracing() {
@@ -127,7 +149,7 @@ pub fn init_tracing() {
     let (non_blocking, guard) = non_blocking(std::io::stdout());
 
     // Store globally
-    LOG_GUARD.set(guard).expect("Tracing already initialized");
+    keep_log_guard(guard);
 
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_target(true)
@@ -153,7 +175,7 @@ pub fn init_tracing_dbg() {
     let (non_blocking, guard) = non_blocking(std::io::stdout());
 
     // Store globally
-    LOG_GUARD.set(guard).expect("Tracing already initialized");
+    keep_log_guard(guard);
 
     tracing_subscriber::registry()
         .with(filter)

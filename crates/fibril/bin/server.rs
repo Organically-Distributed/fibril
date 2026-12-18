@@ -37,7 +37,10 @@ async fn main() -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
-    Ok(run_server_from_config(ServerConfig::load()?).await?)
+    let outcome = async { Ok(run_server_from_config(ServerConfig::load()?).await?) }.await;
+    // The last lines say how the broker stopped, so they must reach the log.
+    fibril_util::flush_logs();
+    outcome
 }
 
 /// Diagnostic build: same server, with task polls counted by spawn site.
