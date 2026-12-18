@@ -1165,13 +1165,15 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
 
 - Python client on Python 3.13 and newer. Python 3.13 began refusing a CA
   without a key usage extension and a certificate without an authority key
-  identifier, which describes the certificates brokers generate, so
+  identifier, which described the certificates brokers generated, so
   `with_tls_ca_path` could not connect to a broker using generated TLS
-  material. The client no longer applies that profile to a CA named by path,
-  and still checks signatures, validity, the CA flag and the host name. The
-  system trust store keeps Python's default. Pinning a CA fingerprint also
-  failed there with an `AttributeError`, because the certificate chain is
-  returned as bytes on 3.13. Both are fixed.
+  material. Brokers now generate material that passes, and the client keeps
+  Python's strict default. For material generated earlier, the error now
+  names the cause and the ways out: regenerate, pin with
+  `with_tls_ca_fingerprint`, or accept it with the new
+  `with_tls_legacy_certificates()`. Pinning a CA fingerprint also failed on
+  3.13 with an `AttributeError`, because the certificate chain is returned
+  as bytes there. That is fixed.
 - Generated TLS material now carries the extensions strict verifiers
   require: key usage on the deployment CA, and an authority key identifier
   and key usage on server and client certificates. This applies to material

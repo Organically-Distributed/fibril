@@ -34,8 +34,14 @@ from fibril.protocol import Op
 from fibril import wire
 
 
-def _mint_certs(tmp: Path) -> tuple[Path, Path, Path]:
-    """Mint a throwaway CA and a localhost server certificate."""
+def _mint_certs(tmp: Path, legacy: bool = False) -> tuple[Path, Path, Path]:
+    """Mint a throwaway CA and a localhost server certificate.
+
+    The material carries what the strict X.509 profile requires, as a current
+    broker's does: a key usage on the CA, and key identifiers and a key usage
+    on the server certificate. ``legacy`` leaves the CA's key usage out, as
+    brokers up to 0.4 did, which Python refuses by default from 3.13.
+    """
     ca_key, ca_pem = tmp / "ca.key", tmp / "ca.pem"
     server_key, server_csr, server_pem = (
         tmp / "server.key",
@@ -43,7 +49,13 @@ def _mint_certs(tmp: Path) -> tuple[Path, Path, Path]:
         tmp / "server.pem",
     )
     ext = tmp / "san.cnf"
-    ext.write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+    ext.write_text(
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid\n"
+        "keyUsage=critical,digitalSignature\n"
+    )
+    ca_usage = [] if legacy else ["-addext", "keyUsage=critical,keyCertSign,cRLSign"]
 
     def ossl(*args: str) -> None:
         subprocess.run(["openssl", *args], check=True, capture_output=True)
@@ -51,7 +63,7 @@ def _mint_certs(tmp: Path) -> tuple[Path, Path, Path]:
     ossl(
         "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
         "-keyout", str(ca_key), "-out", str(ca_pem), "-days", "2", "-nodes",
-        "-subj", "/CN=Fibril Py Test CA",
+        "-subj", "/CN=Fibril Py Test CA", *ca_usage,
     )
     ossl(
         "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
@@ -345,22 +357,63 @@ def test_ca_pin_without_cryptography_is_actionable(
         _verify_pinned_chain([leaf_der, ca_der], hashlib.sha256(ca_der).digest())
 
 
-def test_a_named_ca_is_not_held_to_the_strict_profile(certs: tuple[Path, Path, Path]) -> None:
-    """The test CA has no key usage extension and its leaf no authority key
-    identifier, like the material brokers generated before those were added.
-    Python 3.13 turned on a profile that refuses both, so the handshake tests
-    above only pass while a CA named by path is exempt from it."""
+async def test_material_without_the_strict_extensions_is_refused_until_accepted(
+    tmp_path: Path,
+) -> None:
+    """A CA without a key usage, as brokers up to 0.4 generated, fails the
+    profile Python applies from 3.13. The error has to say that the CA is the
+    right one and what to do, since the usual advice is to trust the CA. The
+    material connects once accepted on purpose, and by fingerprint pin, which
+    does not depend on the extensions."""
+    ca_pem, server_pem, server_key = _mint_certs(tmp_path, legacy=True)
+    broker = FakeBroker(ssl_context=_server_context(server_pem, server_key, ca_pem))
+    await broker.start()
+    try:
+        by_path = ClientOptions().with_tls_ca_path(str(ca_pem)).with_tls_server_name("localhost")
+        if sys.version_info >= (3, 13):
+            with pytest.raises(TlsCertificateUntrustedError) as refused:
+                await Client.connect(("127.0.0.1", broker.port), by_path)
+            message = str(refused.value)
+            assert "with_tls_legacy_certificates()" in message
+            assert "with_tls_ca_fingerprint" in message
+            assert "Trust the broker CA via" not in message
+        for options in (
+            by_path.with_tls_legacy_certificates(),
+            ClientOptions().with_tls_ca_fingerprint(_leaf_fingerprint(server_pem)),
+        ):
+            client = await Client.connect(("127.0.0.1", broker.port), options)
+            await client.shutdown()
+    finally:
+        await broker.stop()
+
+
+def test_the_strict_profile_is_left_on_unless_declined(certs: tuple[Path, Path, Path]) -> None:
     from fibril.client import TlsOptions, _build_ssl_context
 
     ca_pem, _, _ = certs
+    default_flags = ssl.create_default_context().verify_flags
     named = _build_ssl_context(TlsOptions(ca_path=str(ca_pem)))
-    assert not named.verify_flags & ssl.VERIFY_X509_STRICT
-    assert named.verify_mode == ssl.CERT_REQUIRED
-    assert named.check_hostname
+    assert named.verify_flags == default_flags
+    assert named.verify_mode == ssl.CERT_REQUIRED and named.check_hostname
 
-    # The system trust store keeps whatever this Python applies by default.
-    system = _build_ssl_context(TlsOptions())
-    assert system.verify_flags == ssl.create_default_context().verify_flags
+    declined = _build_ssl_context(TlsOptions(ca_path=str(ca_pem), legacy_certificates=True))
+    assert not declined.verify_flags & ssl.VERIFY_X509_STRICT
+    assert declined.verify_mode == ssl.CERT_REQUIRED and declined.check_hostname
+
+    # Declining applies to a CA named by path only.
+    system = _build_ssl_context(TlsOptions(legacy_certificates=True))
+    assert system.verify_flags == default_flags
+
+
+def test_another_verification_failure_keeps_the_usual_advice() -> None:
+    from fibril.client import TlsOptions, _strict_profile_guidance
+
+    named = TlsOptions(ca_path="ca.pem")
+    profile = ssl.SSLCertVerificationError("CA cert does not include key usage extension")
+    assert _strict_profile_guidance(profile, named) is not None
+    assert _strict_profile_guidance(profile, TlsOptions()) is None
+    unknown_issuer = ssl.SSLCertVerificationError("unable to get local issuer certificate")
+    assert _strict_profile_guidance(unknown_issuer, named) is None
 
 
 def test_a_presented_chain_is_read_as_der_or_as_certificate_objects() -> None:

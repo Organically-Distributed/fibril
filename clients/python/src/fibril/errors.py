@@ -170,12 +170,17 @@ class TlsCertificateUntrustedError(FibrilError):
     A trust configuration problem, distinct from a transport mismatch.
     """
 
-    def __init__(self, detail: str) -> None:
+    def __init__(self, detail: str, guidance: str | None = None) -> None:
+        # The usual fix is to tell the client which CA to trust. A caller that
+        # knows a more specific one passes it in place of that advice.
         super().__init__(
-            f"broker certificate verification failed: {detail}. Trust the broker "
-            "CA via with_tls_ca_path(...) (generated deployments write "
-            "<data_dir>/node/tls/ca.pem) or pin with_tls_ca_fingerprint(...) from the "
-            "broker startup log"
+            f"broker certificate verification failed: {detail}. "
+            + (
+                guidance
+                or "Trust the broker CA via with_tls_ca_path(...) (generated deployments "
+                "write <data_dir>/node/tls/ca.pem) or pin with_tls_ca_fingerprint(...) "
+                "from the broker startup log"
+            )
         )
 
 
