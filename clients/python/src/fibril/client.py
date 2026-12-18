@@ -446,6 +446,16 @@ def _build_ssl_context(tls: TlsOptions) -> ssl.SSLContext:
             context = ssl.create_default_context(cafile=tls.ca_path)
         except (OSError, ssl.SSLError) as err:
             raise TlsConfigError(f"failed to load tls ca_path {tls.ca_path}: {err}") from err
+        # From Python 3.13 the default context also applies the strict RFC 5280
+        # profile, which refuses a CA without a key usage extension and a leaf
+        # without an authority key identifier. Private CAs often lack both,
+        # including the per-deployment CA of brokers set up before those
+        # extensions were added, and a CA cannot gain one without being
+        # replaced. The CA named here is trusted on purpose, so the profile is
+        # not applied to it. Signatures, validity dates, the CA flag and the
+        # host name are still checked, which is what the other Fibril clients
+        # check. The system trust store keeps the strict default.
+        context.verify_flags &= ~ssl.VERIFY_X509_STRICT
     else:
         context = ssl.create_default_context()
     if (tls.client_cert_path is None) != (tls.client_key_path is None):
@@ -554,7 +564,10 @@ def _verify_pinned_connection(ssl_object: ssl.SSLObject, pin: bytes) -> bool:
     except ssl.SSLError:
         presented = []
     for cert in presented:
-        der = ssl.PEM_cert_to_DER_cert(cert.public_bytes())
+        # The public method returns DER bytes. The private one it wraps, which
+        # was the only way to the chain before 3.13, returns certificate
+        # objects that serialize to PEM.
+        der = cert if isinstance(cert, bytes) else ssl.PEM_cert_to_DER_cert(cert.public_bytes())
         if der != leaf:
             chain_der.append(der)
     return _verify_pinned_chain(chain_der, pin)

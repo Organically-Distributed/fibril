@@ -1163,6 +1163,20 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
 
 ### Fixed
 
+- Python client on Python 3.13 and newer. Python 3.13 began refusing a CA
+  without a key usage extension and a certificate without an authority key
+  identifier, which describes the certificates brokers generate, so
+  `with_tls_ca_path` could not connect to a broker using generated TLS
+  material. The client no longer applies that profile to a CA named by path,
+  and still checks signatures, validity, the CA flag and the host name. The
+  system trust store keeps Python's default. Pinning a CA fingerprint also
+  failed there with an `AttributeError`, because the certificate chain is
+  returned as bytes on 3.13. Both are fixed.
+- Generated TLS material now carries the extensions strict verifiers
+  require: key usage on the deployment CA, and an authority key identifier
+  and key usage on server and client certificates. This applies to material
+  generated from now on. An existing CA is kept as it is.
+
 - Flushing a stream's cursor commits syncs them again before it returns.
   Cursor commits are written without a per-commit fsync, so a flush, which
   shutdown relies on, only wrote them and a power cut right after could lose

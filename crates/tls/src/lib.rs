@@ -351,6 +351,7 @@ pub fn issue_client_certificate(
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, identity);
+    mark_as_issued_leaf(&mut params);
     let cert = params.signed_by(&client_key, &ca_cert, &ca_key)?;
     Ok((cert.pem(), client_key.serialize_pem()))
 }
@@ -539,6 +540,13 @@ pub fn ensure_generated_material(dir: &Path, extra_sans: &[String]) -> Result<()
             let ca_key = rcgen::KeyPair::generate()?;
             let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new())?;
             ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            // Verifiers that apply RFC 5280 strictly refuse a CA with no key
+            // usage extension. Python does so by default from 3.13.
+            ca_params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::CrlSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
             ca_params
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, "Fibril per-deployment CA");
@@ -585,6 +593,7 @@ pub fn ensure_generated_material(dir: &Path, extra_sans: &[String]) -> Result<()
     server_params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "fibril-broker");
+    mark_as_issued_leaf(&mut server_params);
     let server_cert = server_params.signed_by(&server_key, &ca_cert, &ca_key)?;
 
     // Build the complete set in the staging dir first.
@@ -629,6 +638,16 @@ pub fn ensure_generated_material(dir: &Path, extra_sans: &[String]) -> Result<()
         GeneratedPlan::Reuse => {}
     }
     Ok(())
+}
+
+/// Give a certificate issued by the deployment CA the extensions a strict
+/// RFC 5280 verifier requires of it: the issuer's key identifier, and a key
+/// usage. Python applies those checks by default from 3.13 and refuses a
+/// certificate without them. No extended key usage is set, so the same
+/// certificate keeps working on either side of a connection.
+fn mark_as_issued_leaf(params: &mut rcgen::CertificateParams) {
+    params.use_authority_key_identifier_extension = true;
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
 }
 
 fn rename(from: &Path, to: &Path) -> Result<(), TlsSetupError> {
@@ -845,6 +864,69 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    /// Python from 3.13, and any verifier applying RFC 5280 strictly,
+    /// refuses a CA without a key usage extension and an issued certificate
+    /// without the issuer's key identifier.
+    #[test]
+    fn generated_certificates_carry_what_strict_verifiers_require() {
+        use x509_parser::prelude::*;
+
+        fn first_der(pem_text: &str) -> Vec<u8> {
+            x509_parser::pem::parse_x509_pem(pem_text.as_bytes())
+                .expect("valid PEM")
+                .1
+                .contents
+        }
+
+        let root = temp_dir("strict");
+        let built = build_server_tls(&TlsMode::AutoSelfSigned, &root, &[])
+            .expect("generate")
+            .expect("enabled");
+        let TlsMaterialSource::Generated { dir, .. } = &built.source else {
+            panic!("expected generated source");
+        };
+        let ca_der = first_der(&fs::read_to_string(dir.join("ca.pem")).expect("ca"));
+        let server_der = first_der(&fs::read_to_string(dir.join("server.pem")).expect("server"));
+        let (client_pem, _) = issue_client_certificate(dir, "orders-service").expect("issue");
+        let client_der = first_der(&client_pem);
+
+        let (_, ca) = parse_x509_certificate(&ca_der).expect("parse ca");
+        let usage = ca.key_usage().expect("extension").expect("ca key usage");
+        assert!(usage.value.key_cert_sign() && usage.value.crl_sign());
+        let ca_key_id = ca
+            .iter_extensions()
+            .find_map(|extension| match extension.parsed_extension() {
+                ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0.to_vec()),
+                _ => None,
+            })
+            .expect("ca subject key identifier");
+
+        for (name, der) in [("server", &server_der), ("client", &client_der)] {
+            let (_, leaf) = parse_x509_certificate(der).expect("parse leaf");
+            let usage = leaf
+                .key_usage()
+                .expect("extension")
+                .expect("leaf key usage");
+            assert!(usage.value.digital_signature(), "{name}");
+            let issuer_key_id = leaf
+                .iter_extensions()
+                .find_map(|extension| match extension.parsed_extension() {
+                    ParsedExtension::AuthorityKeyIdentifier(id) => {
+                        id.key_identifier.as_ref().map(|key| key.0.to_vec())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name} lacks an authority key identifier"));
+            assert_eq!(issuer_key_id, ca_key_id, "{name}");
+            // No extended key usage, so the certificate serves on either
+            // side of a connection.
+            assert!(
+                leaf.extended_key_usage().expect("extension").is_none(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

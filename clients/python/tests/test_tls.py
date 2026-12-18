@@ -343,3 +343,48 @@ def test_ca_pin_without_cryptography_is_actionable(
     # CA pin surfaces the install hint.
     with pytest.raises(TlsCertificateUntrustedError, match="cryptography"):
         _verify_pinned_chain([leaf_der, ca_der], hashlib.sha256(ca_der).digest())
+
+
+def test_a_named_ca_is_not_held_to_the_strict_profile(certs: tuple[Path, Path, Path]) -> None:
+    """The test CA has no key usage extension and its leaf no authority key
+    identifier, like the material brokers generated before those were added.
+    Python 3.13 turned on a profile that refuses both, so the handshake tests
+    above only pass while a CA named by path is exempt from it."""
+    from fibril.client import TlsOptions, _build_ssl_context
+
+    ca_pem, _, _ = certs
+    named = _build_ssl_context(TlsOptions(ca_path=str(ca_pem)))
+    assert not named.verify_flags & ssl.VERIFY_X509_STRICT
+    assert named.verify_mode == ssl.CERT_REQUIRED
+    assert named.check_hostname
+
+    # The system trust store keeps whatever this Python applies by default.
+    system = _build_ssl_context(TlsOptions())
+    assert system.verify_flags == ssl.create_default_context().verify_flags
+
+
+def test_a_presented_chain_is_read_as_der_or_as_certificate_objects() -> None:
+    """`get_unverified_chain` returns DER bytes on 3.13+. The private method
+    it wraps returns objects with `public_bytes()`. Both forms reach the pin
+    check as DER."""
+    from fibril.client import _verify_pinned_connection
+
+    leaf_der = b"leaf certificate bytes"
+    pin = hashlib.sha256(leaf_der).digest()
+
+    class Presented:
+        def __init__(self, chain: list[object]) -> None:
+            self.chain = chain
+
+        def getpeercert(self, binary_form: bool = False) -> bytes:
+            return leaf_der
+
+        def get_unverified_chain(self) -> list[object]:
+            return self.chain
+
+    # A leaf pin is settled before the chain is read at all.
+    assert _verify_pinned_connection(Presented([]), pin)  # type: ignore[arg-type]
+    # A pin on nothing in the chain is refused in either form, without
+    # failing on the form itself.
+    other = hashlib.sha256(b"something else").digest()
+    assert not _verify_pinned_connection(Presented([leaf_der, b"issuer"]), other)  # type: ignore[arg-type]

@@ -272,6 +272,11 @@ CA) path-validates the presented chain, which needs Python 3.13+ (to expose the
 chain) and the optional `cryptography` package (`pip install fibril[tls-pin]`);
 otherwise pin the leaf certificate or use `with_tls_ca_path`.
 
+Python 3.13 and newer verify certificates against a stricter profile by
+default, which refuses many private CAs. The client does not apply that
+profile to a CA given with `with_tls_ca_path`, since that CA is trusted on
+purpose, and applies Python's default when the system trust store is used.
+
 ## Reconnect Policy
 
 The conservative default is the safest operational behavior. It keeps matching
