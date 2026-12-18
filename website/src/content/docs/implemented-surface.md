@@ -84,7 +84,8 @@ See also: [recovery quarantine](/reliability/recovery-quarantine/).
 | `recovery.on_mismatch` policy | Implemented | Startup config: `quarantine` (default), `refuse`, or `ignore` |
 | Per-partition quarantine | Implemented | A bad partition is parked (its ops error) while the rest of the broker stays up |
 | Operator repair | Implemented | Admin quarantine banner + `/admin/api/quarantine/repair`; journaled suffix truncation retains earlier events and resumes before log opening |
-| Readiness health | Implemented | `/readyz` reflects quarantine state and the configured policy |
+| Readiness health | Implemented | `/readyz` is 503 while draining, after a start until followed partitions have caught up once (bounded by `admin.ready_catch_up_timeout_ms`), and under the Refuse policy with a quarantined partition |
+| Graceful stop on SIGTERM | Implemented | Reports not ready, notifies clients, hands owned partitions off within `connection.drain_handoff_timeout_ms`, syncs storage and exits 0. A second signal exits at once. See [stopping and restarting a broker](/deployment/cluster/#stopping-and-restarting-a-broker) |
 | Quarantine metric | Implemented | `recovery.quarantined` gauge and `quarantines_total` counter in the recovery snapshot, exported as `fibril_recovery_quarantined` and `fibril_recovery_quarantines_total` on `/metrics` |
 
 Conditions and limits:

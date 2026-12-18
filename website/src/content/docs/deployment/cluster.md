@@ -181,6 +181,56 @@ It shows the members, per-partition ownership, and consensus state. A healthy
 cluster lists every node and a leader. Clients can connect to any broker and are
 redirected to the owner of each partition.
 
+## Stopping and restarting a broker
+
+A broker asked to stop with SIGTERM, which is what `systemctl stop`,
+`docker stop` and Kubernetes send, shuts down in order:
+
+1. It reports not ready. `/readyz` answers 503 with `"reason": "draining"`,
+   so a load balancer stops sending it new connections.
+2. It tells connected clients it is going away, and its heartbeat tells the
+   controller to move the partitions it owns to other brokers. It waits for
+   that, up to `connection.drain_handoff_timeout_ms` (30 seconds by default).
+3. It stops its workers, syncs storage and exits with status 0.
+
+Both listeners keep serving until step 3. A second SIGTERM, or an interrupt,
+exits at once.
+
+Give the process more time than the handoff bound before it is killed: 60
+seconds covers the defaults. That is `terminationGracePeriodSeconds` on
+Kubernetes, `TimeoutStopSec` in a systemd unit and `--time` for `docker stop`,
+whose default of 10 seconds is too short for a broker that owns partitions.
+
+A broker that is killed outright loses nothing that was confirmed. What the
+orderly stop saves is time: without it, each partition the broker owned waits
+for the controller to notice the missing heartbeat and then goes through
+recovery.
+
+After a restart, `/readyz` answers 503 until the broker sees itself in the
+cluster's state (`"reason": "joining"`) and then until every partition it
+follows has caught up with its owner once (`"reason": "catching_up"`). The
+copies it came back with are stale until then, and taking another broker
+down meanwhile would leave those partitions with fewer current copies than
+it seems. So to restart a cluster one broker at a time, wait for each
+broker's `/readyz` to return 200 before stopping the next. A Kubernetes
+StatefulSet does this by itself when `/readyz` is the readiness probe.
+
+Two limits on that wait:
+
+- It passes once. A follower that falls behind later, under load, is an
+  [attention item](/deployment/monitoring/#attention-kinds) and does not take
+  a serving broker out of rotation.
+- It gives up after `admin.ready_catch_up_timeout_ms` (5 minutes by default)
+  and reports ready with `"degraded": true`, so that a follower which cannot
+  catch up, for example behind an owner that is down, does not hold the
+  broker out of service for good. Set it to `0` to wait without a bound.
+
+All brokers of a cluster must still run the same version, so this covers
+restarts and configuration changes, not upgrades across versions.
+
+A standalone broker has nowhere to hand off to. It notifies its clients,
+syncs and exits, and clients reconnect when it is back.
+
 ## Restarts and stuck partitions
 
 When every node restarts at once, the newly elected controller keeps existing

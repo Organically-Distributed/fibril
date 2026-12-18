@@ -23,6 +23,11 @@ bind = "0.0.0.0:9876"
 # stream subscriptions and lag evictions) for materialized channels. Turn
 # it off when many active channels would strain the scraper.
 metrics_per_channel = true
+# After a restart, /readyz reports the broker as catching up until every
+# partition it follows has caught up once. This bounds that wait, in
+# milliseconds, after which the broker reports ready anyway. 0 waits without
+# a bound.
+ready_catch_up_timeout_ms = 300000
 
 [admin.listener]
 bind = "0.0.0.0:8081"

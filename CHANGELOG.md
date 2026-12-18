@@ -139,6 +139,20 @@ versions may still change the API and wire protocol. 1.0 commits to stability.
 
 ### Added
 
+- Graceful stop on SIGTERM. A broker asked to stop reports not ready, tells
+  its clients it is going away, hands the partitions it owns to other
+  brokers within `connection.drain_handoff_timeout_ms`, syncs storage and
+  exits 0. Until now SIGTERM killed the process and every owned partition
+  went through failover detection and recovery. A second signal exits at
+  once. The last log lines are flushed, which they were not guaranteed to
+  be.
+- `/readyz` reflects more than quarantine. It answers 503 while the broker
+  drains, and after a start until every partition it follows has caught up
+  once, so restarting brokers one at a time can wait on it. The wait passes
+  once and is bounded by the new `admin.ready_catch_up_timeout_ms` (5
+  minutes by default). See
+  [stopping and restarting a broker](https://fibril.sh/deployment/cluster/#stopping-and-restarting-a-broker).
+
 - MCP endpoint for agents. Every broker serves the Model Context Protocol at
   `/mcp` on its admin listener: fifteen read-only tools over the admin API
   (attention items, queues, streams, messages, topology, activity, settings,

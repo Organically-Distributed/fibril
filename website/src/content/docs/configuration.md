@@ -170,6 +170,7 @@ These fields are read on process start.
 | `admin.auth.username` | `FIBRIL_ADMIN_USERNAME` | `--admin-username` | `fibril` |
 | `admin.auth.password` | `FIBRIL_ADMIN_PASSWORD` | `--admin-password` | unset |
 | `admin.metrics_per_channel` | `FIBRIL_ADMIN_METRICS_PER_CHANNEL` | none | `true` |
+| `admin.ready_catch_up_timeout_ms` | `FIBRIL_ADMIN_READY_CATCH_UP_TIMEOUT_MS` | none | `300000` |
 | `tls.enabled` | `FIBRIL_TLS_ENABLED` | none | `false` |
 | `tls.cert_path` | `FIBRIL_TLS_CERT_PATH` | none | unset |
 | `tls.key_path` | `FIBRIL_TLS_KEY_PATH` | none | unset |
@@ -311,6 +312,11 @@ and `ignore` truncates to the last valid record. See
 
 `admin.auth.enabled = true` requires both `admin.auth.username` and `admin.auth.password`.
 The admin password is intentionally not shown in the dashboard startup summary.
+
+`admin.ready_catch_up_timeout_ms` bounds how long `/readyz` reports a
+restarted broker as catching up before it reports ready anyway. `0` waits
+without a bound. See
+[stopping and restarting a broker](/deployment/cluster/#stopping-and-restarting-a-broker).
 
 `admin.metrics_per_channel` controls whether the Prometheus `/metrics`
 endpoint on the admin listener includes per-channel series (queue depth,

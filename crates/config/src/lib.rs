@@ -581,6 +581,10 @@ impl ServerConfig {
         if let Some(value) = env_value(&mut get, "FIBRIL_ADMIN_METRICS_PER_CHANNEL")? {
             self.admin.metrics_per_channel = parse_env("FIBRIL_ADMIN_METRICS_PER_CHANNEL", &value)?;
         }
+        if let Some(value) = env_value(&mut get, "FIBRIL_ADMIN_READY_CATCH_UP_TIMEOUT_MS")? {
+            self.admin.ready_catch_up_timeout_ms =
+                parse_env("FIBRIL_ADMIN_READY_CATCH_UP_TIMEOUT_MS", &value)?;
+        }
         if let Some(value) = env_value(&mut get, "FIBRIL_AUTH_USERNAME")? {
             // Paired with FIBRIL_AUTH_PASSWORD below into one seed entry;
             // validation rejects a half-set pair.
@@ -1151,6 +1155,14 @@ pub struct AdminSection {
     /// are always exported. Turn off for deployments with many active
     /// channels where the series count would strain the scraper.
     pub metrics_per_channel: bool,
+    /// How long `/readyz` may answer "catching up" after a start before it
+    /// reports ready anyway, in milliseconds. A restarted broker is not
+    /// ready until the partitions it follows have caught up once, so that
+    /// an orchestrator restarting brokers one at a time waits for each. The
+    /// bound keeps a follower that cannot catch up, for example behind an
+    /// owner that is down, from holding the broker out of service for good.
+    /// 0 waits without a bound.
+    pub ready_catch_up_timeout_ms: u64,
 }
 
 impl Default for AdminSection {
@@ -1162,6 +1174,7 @@ impl Default for AdminSection {
             },
             auth: AdminAuthSection::default(),
             metrics_per_channel: true,
+            ready_catch_up_timeout_ms: 300_000,
         }
     }
 }

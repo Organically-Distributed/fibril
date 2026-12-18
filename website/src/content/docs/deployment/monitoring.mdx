@@ -236,8 +236,19 @@ links to the page where it is resolved.
 
 ## Health endpoints
 
-`/healthz` and `/readyz` live on the same listener without auth. `/readyz`
-reflects quarantine state and the configured recovery policy, so it is the
-right probe for load balancers and orchestrators. See
-[failure modes](/reliability/failure-modes/) for how they behave under
-faults.
+`/healthz` and `/readyz` live on the same listener without auth. `/healthz`
+answers while the process runs. `/readyz` is the probe for load balancers and
+orchestrators. It answers 503, with the reason in the body, in four cases:
+
+| Reason | When |
+| --- | --- |
+| `draining` | The broker was asked to stop and is handing its partitions off |
+| `joining` | After a start, until the broker sees itself in the cluster's state |
+| `catching_up` | After that, until every partition it follows has caught up once |
+| `quarantined` | A partition is quarantined and the recovery policy is to refuse |
+
+Otherwise it answers 200: a plain `ok`, or a body with `"degraded": true`
+when a partition is quarantined under the default policy or the catch-up
+wait ran out. See
+[stopping and restarting a broker](/deployment/cluster/#stopping-and-restarting-a-broker)
+and [failure modes](/reliability/failure-modes/).

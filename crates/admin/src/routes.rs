@@ -2884,31 +2884,81 @@ pub async fn repair_partition(
     }
 }
 
-/// Readiness probe. A quarantined partition means something needs an operator.
-/// Under the Quarantine policy the broker keeps serving the healthy partitions,
-/// so it stays ready (200) but reports `degraded`; under Refuse it fails
-/// readiness (503) so the problem cannot be missed.
+/// Readiness probe: whether to send this broker traffic, and whether an
+/// orchestrator restarting brokers one at a time may go on to the next.
+///
+/// Not ready (503) while the broker is draining, since it is about to go
+/// away, and after a start until it has joined the cluster and the
+/// partitions it follows have caught up once, see
+/// [`crate::server::StartupCatchUp`].
+///
+/// A quarantined partition means something needs an operator. Under the
+/// Quarantine policy the broker keeps serving the healthy partitions, so it
+/// stays ready (200) but reports `degraded`; under Refuse it fails readiness
+/// (503) so the problem cannot be missed.
+///
+/// A broker with nothing to report answers a plain `ok`.
 pub async fn readyz(State(server): State<Arc<AdminServer>>) -> Response {
+    let not_ready = |reason: &str, detail: serde_json::Value| {
+        let mut body = serde_json::json!({ "ready": false, "reason": reason });
+        if let (Some(body), Some(detail)) = (body.as_object_mut(), detail.as_object()) {
+            body.extend(detail.clone());
+        }
+        (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+    };
+
+    if server
+        .draining_flag
+        .as_ref()
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return not_ready("draining", serde_json::json!({}));
+    }
+
     let quarantined = server.storage.quarantined_partitions();
-    if quarantined.is_empty() {
+    if !quarantined.is_empty()
+        && matches!(
+            server.storage.recovery_mismatch_policy(),
+            RecoveryMismatchPolicy::Refuse
+        )
+    {
+        return not_ready(
+            "quarantined",
+            serde_json::json!({ "degraded": true, "quarantined": quarantined }),
+        );
+    }
+
+    let catch_up = server
+        .startup_catch_up
+        .as_ref()
+        .map(crate::server::StartupCatchUp::state);
+    let behind = match catch_up {
+        Some(crate::server::CatchUpState::Waiting(progress)) => {
+            return not_ready(
+                if progress.joined { "catching_up" } else { "joining" },
+                serde_json::json!({
+                    "followed": progress.followed,
+                    "caught_up": progress.caught_up,
+                }),
+            );
+        }
+        Some(crate::server::CatchUpState::TimedOut(progress)) => Some(progress),
+        _ => None,
+    };
+
+    if quarantined.is_empty() && behind.is_none() {
         return (StatusCode::OK, "ok").into_response();
     }
-    let ready = !matches!(
-        server.storage.recovery_mismatch_policy(),
-        RecoveryMismatchPolicy::Refuse
-    );
-    let status = if ready {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    (
-        status,
-        Json(serde_json::json!({
-            "ready": ready,
-            "degraded": true,
-            "quarantined": quarantined,
-        })),
-    )
-        .into_response()
+    let mut body = serde_json::json!({ "ready": true, "degraded": true });
+    if !quarantined.is_empty() {
+        body["quarantined"] = serde_json::json!(quarantined);
+    }
+    if let Some(progress) = behind {
+        // The wait ran out with followers still behind.
+        body["catch_up_timed_out"] = serde_json::json!({
+            "followed": progress.followed,
+            "caught_up": progress.caught_up,
+        });
+    }
+    (StatusCode::OK, Json(body)).into_response()
 }

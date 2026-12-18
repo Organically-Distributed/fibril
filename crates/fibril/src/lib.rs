@@ -1954,7 +1954,72 @@ fn write_node_file(
     })
 }
 
+/// Run the server until the process is asked to stop, then shut down
+/// gracefully, see [`run_server_until`].
 pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilServerError> {
+    run_server_until(config, async {
+        shutdown_signal().await;
+        // The graceful path is bounded but can take a while. A second
+        // signal means the operator will not wait for it.
+        tokio::spawn(async {
+            shutdown_signal().await;
+            tracing::warn!("second termination signal, exiting without waiting");
+            fibril_util::flush_logs();
+            std::process::exit(1);
+        });
+    })
+    .await
+}
+
+/// Resolves when the process is asked to stop: SIGTERM, which is what
+/// orchestrators and service managers send, or an interrupt from a terminal.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = terminate.recv() => tracing::info!("SIGTERM received"),
+                    _ = tokio::signal::ctrl_c() => tracing::info!("interrupt received"),
+                }
+            }
+            Err(err) => {
+                tracing::warn!("cannot listen for SIGTERM ({err}), only an interrupt stops gracefully");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("interrupt received");
+    }
+}
+
+/// How long the final flush of storage may take once ownership has moved.
+/// A stop that hangs is worse than one that gives up: the orchestrator's
+/// own deadline would kill the process mid-write.
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Run the server until `shutdown` resolves, then stop in the order that
+/// loses nothing and surprises no client:
+///
+/// 1. Mark the node draining. `/readyz` turns to 503 so load balancers stop
+///    sending new connections, and in a cluster the heartbeat tells the
+///    controller to move this node's partitions.
+/// 2. Tell connected clients the broker is going away, and in a cluster wait,
+///    up to `connection.drain_handoff_timeout_ms`, for ownership to move.
+///    Without this a restart sends every owned partition through failover
+///    detection and recovery, which is slower and is what a kill does.
+/// 3. Stop the broker's workers and sync storage.
+///
+/// A broker killed outright is still safe, since confirmed messages are
+/// durable. This path makes a planned stop quick for clients as well.
+pub async fn run_server_until(
+    config: ServerConfig,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), FibrilServerError> {
     let mut config = config;
     // Validate or create the data dir before anything reads or writes in it.
     let layout = NodeLayout::open_or_init(&config.server.data_dir, &config.coordination.node_id)?;
@@ -2566,7 +2631,8 @@ pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilSe
             None => controller,
         }
     };
-    let admin = admin.with_drain(Arc::new(drain_controller));
+    let drain_controller = Arc::new(drain_controller);
+    let admin = admin.with_drain(drain_controller.clone());
 
     // Operator test publish from the queue detail page, through the real
     // publish path so counters, delivery, and durability all engage.
@@ -2586,8 +2652,30 @@ pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilSe
         );
     }));
 
-    // The parked-drain attention rule reads this node's draining state.
+    // The parked-drain attention rule and `/readyz` read this node's
+    // draining state.
     let admin = admin.with_draining_flag(draining.clone());
+
+    // After a restart, hold readiness until the partitions this node follows
+    // have caught up once. A standalone broker follows nothing.
+    let admin = match ganglion_parts.as_ref() {
+        Some(parts) => {
+            let coordination = parts.coordination.clone();
+            let node_id = config.coordination.node_id.clone();
+            let broker = broker.clone();
+            let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+            let timeout = config.admin.ready_catch_up_timeout_ms;
+            admin.with_startup_catch_up(
+                Arc::new(move || {
+                    let workers = broker.sparse_queue_observability_report().replication_followers;
+                    let mut seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    startup_catch_up_progress(&coordination.snapshot(), &node_id, &workers, &mut seen)
+                }),
+                (timeout > 0).then(|| Duration::from_millis(timeout)),
+            )
+        }
+        None => admin,
+    };
 
     // Per-broker exclusive-cohort view (this node's local cohort membership,
     // with each member's live per-partition coverage for the queue detail page).
@@ -2780,6 +2868,10 @@ pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilSe
         Duration::from_secs(10),
     );
 
+    let shutdown_broker = broker.clone();
+    let shutdown_draining = draining.clone();
+    let shutdown_in_cluster = declare_coordinator.is_some();
+    let shutdown_settings = runtime_settings.subscribe();
     let broker_server_fut = async move {
         run_protocol_server(
             config.broker.listener.bind,
@@ -2799,9 +2891,123 @@ pub async fn run_server_from_config(config: ServerConfig) -> Result<(), FibrilSe
     let admin_server_fut =
         async move { admin.run().await.map_err(FibrilServerError::AdminListener) };
 
-    tokio::try_join!(broker_server_fut, admin_server_fut)?;
+    let listeners = async { tokio::try_join!(broker_server_fut, admin_server_fut) };
+    tokio::pin!(listeners);
+    tokio::select! {
+        served = &mut listeners => {
+            served?;
+            return Ok(());
+        }
+        _ = shutdown => {}
+    }
 
+    tracing::info!("shutting down gracefully");
+    shutdown_draining.store(true, std::sync::atomic::Ordering::Relaxed);
+    let grace_ms = if shutdown_in_cluster {
+        shutdown_settings
+            .borrow()
+            .settings
+            .connection
+            .drain_handoff_timeout_ms
+            .unwrap_or(fibril_broker::runtime_settings::DEFAULT_DRAIN_HANDOFF_TIMEOUT_MS)
+    } else {
+        // A standalone broker has nowhere to hand off to, so it does not
+        // linger: clients reconnect once it is back.
+        0
+    };
+    // Both listeners keep serving through the handoff. The admin listener
+    // answers `/readyz` with "draining", which is how a load balancer learns
+    // to stop sending. The broker listener lets a follower that has to
+    // reconnect finish catching up, which the handoff waits on.
+    let drain = fibril_admin::BrokerDrainController::announce_drain(
+        drain_controller.as_ref(),
+        grace_ms,
+        "the broker is shutting down".to_string(),
+    );
+    let outcome = tokio::select! {
+        served = &mut listeners => {
+            served?;
+            return Ok(());
+        }
+        outcome = drain => outcome,
+    };
+    tracing::info!(
+        connections_notified = outcome.connections_notified,
+        handoff_complete = outcome.handoff_complete,
+        owned_partitions_remaining = outcome.owned_partitions_remaining,
+        handoff_waited_ms = outcome.handoff_waited_ms,
+        "clients notified and ownership handed off"
+    );
+    if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, shutdown_broker.shutdown_graceful())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "storage did not finish flushing within {SHUTDOWN_FLUSH_TIMEOUT:?}, exiting anyway"
+        );
+    }
+    tracing::info!("shutdown complete");
     Ok(())
+}
+
+/// Count the partitions `node_id` follows and how many of them have caught
+/// up with their owner at least once since this process started.
+///
+/// `seen` remembers each partition from the first time its worker reports
+/// caught up. A follower under steady traffic alternates between caught up
+/// and reading more, so asking for all of them to be caught up at the same
+/// instant could wait forever on a healthy node. Having been caught up once
+/// is what matters after a restart: the copy is no longer the stale one the
+/// node came back with.
+pub fn startup_catch_up_progress(
+    snapshot: &fibril_broker::coordination::CoordinationSnapshot,
+    node_id: &str,
+    workers: &[fibril_broker::replication::FollowerReplicationWorkerObservability],
+    seen: &mut std::collections::HashSet<(String, fibril_broker::Partition, Option<String>)>,
+) -> fibril_admin::CatchUpProgress {
+    for worker in workers {
+        let caught_up = worker.state.as_ref().is_some_and(|state| {
+            matches!(
+                state.status,
+                fibril_broker::replication::FollowerReplicationWorkerStatus::CaughtUp
+            )
+        });
+        if caught_up {
+            seen.insert((worker.topic.clone(), worker.partition, worker.group.clone()));
+        }
+    }
+    let followed: Vec<(String, fibril_broker::Partition, Option<String>)> = snapshot
+        .assignments
+        .values()
+        .filter(|assignment| assignment.is_followed_by(node_id))
+        .map(|assignment| {
+            (
+                assignment.queue.topic.to_string(),
+                assignment.queue.partition,
+                assignment.queue.group.as_ref().map(ToString::to_string),
+            )
+        })
+        .chain(
+            snapshot
+                .stream_assignments
+                .values()
+                .filter(|assignment| assignment.is_followed_by(node_id))
+                .map(|assignment| {
+                    (
+                        assignment.stream.topic.to_string(),
+                        assignment.stream.partition,
+                        None,
+                    )
+                }),
+        )
+        .collect();
+    // A partition this node no longer follows needs no remembering.
+    seen.retain(|key| followed.contains(key));
+    fibril_admin::CatchUpProgress {
+        joined: snapshot.nodes.contains_key(node_id),
+        followed: followed.len(),
+        caught_up: followed.iter().filter(|key| seen.contains(*key)).count(),
+    }
 }
 
 /// User management over the local durable store (standalone mode).
@@ -3380,6 +3586,83 @@ impl DeclareCoordinator for CoordinationDeclareCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_catch_up_counts_partitions_caught_up_once() {
+        use fibril_broker::Partition;
+        use fibril_broker::coordination::{CoordinationSnapshot, PartitionAssignment, QueueIdentity};
+        use fibril_broker::replication::{
+            FollowerCursor, FollowerReplicationWorkerObservability, FollowerReplicationWorkerState,
+            FollowerReplicationWorkerStatus,
+        };
+
+        let mut snapshot = CoordinationSnapshot::default();
+        for (topic, owner, follower) in [
+            ("followed.one", "a", "b"),
+            ("followed.two", "a", "b"),
+            ("owned.here", "b", "a"),
+            ("elsewhere", "a", "c"),
+        ] {
+            let assignment = PartitionAssignment::new(
+                QueueIdentity::new(topic, Partition::new(0), None),
+                owner,
+                vec![follower.to_string()],
+                1,
+            );
+            snapshot.assignments.insert(assignment.queue.clone(), assignment);
+        }
+        let worker = |topic: &str, status| FollowerReplicationWorkerObservability {
+            topic: topic.to_string(),
+            partition: Partition::new(0),
+            group: None,
+            state: Some(FollowerReplicationWorkerState {
+                status,
+                ..FollowerReplicationWorkerState::new(FollowerCursor::Queue { next_offset: 0 })
+            }),
+            busy: false,
+        };
+        let mut seen = std::collections::HashSet::new();
+
+        // Only what this node follows counts, and nothing has caught up yet.
+        let idle = [
+            worker("followed.one", FollowerReplicationWorkerStatus::Idle),
+            worker("followed.two", FollowerReplicationWorkerStatus::PendingRetry),
+        ];
+        let progress = startup_catch_up_progress(&snapshot, "b", &idle, &mut seen);
+        assert_eq!((progress.followed, progress.caught_up), (2, 0));
+
+        let one = [
+            worker("followed.one", FollowerReplicationWorkerStatus::CaughtUp),
+            worker("followed.two", FollowerReplicationWorkerStatus::PendingRetry),
+        ];
+        let progress = startup_catch_up_progress(&snapshot, "b", &one, &mut seen);
+        assert_eq!((progress.followed, progress.caught_up), (2, 1));
+
+        // The first is reading again when the second arrives. Both have been
+        // caught up once, which is what is asked.
+        let other = [
+            worker("followed.one", FollowerReplicationWorkerStatus::PendingRetry),
+            worker("followed.two", FollowerReplicationWorkerStatus::CaughtUp),
+        ];
+        let progress = startup_catch_up_progress(&snapshot, "b", &other, &mut seen);
+        assert_eq!((progress.followed, progress.caught_up), (2, 2));
+
+        // A node that follows nothing has nothing to wait for, once the
+        // state it reads is one it appears in.
+        let progress = startup_catch_up_progress(&snapshot, "d", &[], &mut Default::default());
+        assert_eq!((progress.followed, progress.caught_up), (0, 0));
+        assert!(!progress.joined);
+        snapshot.nodes.insert(
+            "d".to_string(),
+            fibril_broker::coordination::NodeInfo {
+                node_id: "d".to_string(),
+                broker_addr: "d:9876".to_string(),
+                admin_addr: None,
+            },
+        );
+        let progress = startup_catch_up_progress(&snapshot, "d", &[], &mut Default::default());
+        assert!(progress.joined);
+    }
 
     #[test]
     fn topology_pushes_share_one_build_until_it_ages() {

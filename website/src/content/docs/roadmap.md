@@ -301,12 +301,11 @@ and should ship with a tested example.
   with one volume per broker, a headless service for coordination peers, a
   client service that selects only public brokers, an optional ServiceMonitor
   and an optional dashboard ingress. Derive the node id and peer list from the
-  pod name. Requirements in the broker:
-  - Hand partitions off on SIGTERM. The drain exists on the admin API only,
-    and the server has no termination handler.
-  - Make `/readyz` reflect catch-up after a restart. It reports quarantined
-    partitions only.
-  - State the rolling-update rules while all nodes must run one version.
+  pod name. The broker side is in place: it hands partitions off on SIGTERM,
+  and `/readyz` holds back after a restart until followed partitions have
+  caught up. The chart sets a termination grace period above the handoff
+  bound and states the rolling-update rules while all nodes must run one
+  version.
   An operator follows the scale-up, scale-down and mixed-version upgrade
   workflows, since those are what it would automate.
 - **Prometheus and Grafana.** Dashboards and alert rules ship under

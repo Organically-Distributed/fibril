@@ -16,7 +16,7 @@ pub use server::{
     AccessAdmin, AccessCheckRequest, AccessCheckResult, AccessEffectiveRequest,
     AccessEffectiveResult, AccessPolicyHistory, AccessPolicyUpdateError, AccessTopic,
     AccessTopicActions,
-    AccessPolicyView, AdminConfig, AdminServer, AdminServerError, AdminNewToken, AdminTokenInfo, AdminUserInfo, BrokerDrainController, NewTokenSpec,
+    AccessPolicyView, AdminConfig, AdminServer, CatchUpProgress, CatchUpProvider, AdminServerError, AdminNewToken, AdminTokenInfo, AdminUserInfo, BrokerDrainController, NewTokenSpec,
     BrokerTestPublisher, CertInfoProvider, CoordinationMembershipManager, DrainOutcome,
     QueueRepartitionManager, RecoveryOverrideManager, RecoveryResourceKind,
     RuntimeSettingsClusterStore, RuntimeSettingsClusterUpdateOutcome,

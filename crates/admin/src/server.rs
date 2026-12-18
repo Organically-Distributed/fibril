@@ -471,6 +471,74 @@ pub trait AccessAdmin: Send + Sync + 'static {
     async fn caller_access(&self, principal: &str) -> Option<crate::auth::CallerAccess>;
 }
 
+/// How far the partitions this node follows have caught up with their
+/// owners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatchUpProgress {
+    /// Whether this node appears in the cluster state it holds. Until it
+    /// does, that state may be empty or from before it was a member, and
+    /// "follows nothing" would be read off a view that is not the cluster's.
+    pub joined: bool,
+    /// Partitions the committed assignments name this node a follower of.
+    pub followed: usize,
+    /// Of those, the ones whose follower worker has reached its owner.
+    pub caught_up: usize,
+}
+
+pub type CatchUpProvider = dyn Fn() -> CatchUpProgress + Send + Sync;
+
+/// Readiness after a start. A restarted broker holds stale copies of the
+/// partitions it follows. Until they have caught up, taking another broker
+/// down leaves those partitions with one current copy fewer than it looks,
+/// so an orchestrator restarting brokers one at a time has to wait here.
+///
+/// The check passes once and stays passed. A follower falling behind later,
+/// under load, is an attention item and not a reason to take a serving
+/// broker out of rotation: if every broker did that at once, the probe
+/// itself would cause the outage.
+pub struct StartupCatchUp {
+    progress: Arc<CatchUpProvider>,
+    /// After this long the broker reports ready anyway. `None` waits.
+    timeout: Option<std::time::Duration>,
+    started: std::time::Instant,
+    done: std::sync::atomic::AtomicBool,
+}
+
+/// What the start-up check says right now.
+pub enum CatchUpState {
+    Done,
+    /// Ready because the wait ran out, with followers still behind.
+    TimedOut(CatchUpProgress),
+    Waiting(CatchUpProgress),
+}
+
+impl StartupCatchUp {
+    pub fn new(progress: Arc<CatchUpProvider>, timeout: Option<std::time::Duration>) -> Self {
+        Self {
+            progress,
+            timeout,
+            started: std::time::Instant::now(),
+            done: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn state(&self) -> CatchUpState {
+        use std::sync::atomic::Ordering;
+        if self.done.load(Ordering::Relaxed) {
+            return CatchUpState::Done;
+        }
+        let progress = (self.progress)();
+        if progress.joined && progress.caught_up >= progress.followed {
+            self.done.store(true, Ordering::Relaxed);
+            return CatchUpState::Done;
+        }
+        if self.timeout.is_some_and(|timeout| self.started.elapsed() >= timeout) {
+            return CatchUpState::TimedOut(progress);
+        }
+        CatchUpState::Waiting(progress)
+    }
+}
+
 pub struct AdminConfig {
     // TODO: better type, parse earlier
     pub bind: String,
@@ -579,6 +647,8 @@ pub struct AdminServer {
     /// Whether this node is draining (set by the drain flow), for the
     /// attention rule that flags a parked drain.
     pub draining_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Readiness after a start, see [`StartupCatchUp`].
+    pub startup_catch_up: Option<StartupCatchUp>,
     /// Optional live-broker set (heartbeat within TTL), wired under ganglion
     /// coordination. Feeds the topology payload's per-node `live` flag and
     /// the activity watcher's joined/left transitions. Absent = all live.
@@ -656,6 +726,7 @@ impl AdminServer {
             audit: Arc::default(),
             derived: crate::audit::DerivedConditions::default(),
             draining_flag: None,
+            startup_catch_up: None,
             liveness: None,
             node_raft_ids: None,
             node_rates: None,
@@ -827,6 +898,17 @@ impl AdminServer {
         flag: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         self.draining_flag = Some(flag);
+        self
+    }
+
+    /// Hold readiness back after a start until the partitions this node
+    /// follows have caught up once, or `timeout` has passed.
+    pub fn with_startup_catch_up(
+        mut self,
+        progress: Arc<CatchUpProvider>,
+        timeout: Option<std::time::Duration>,
+    ) -> Self {
+        self.startup_catch_up = Some(StartupCatchUp::new(progress, timeout));
         self
     }
 
@@ -3287,6 +3369,110 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    async fn ready(server: &Arc<AdminServer>) -> (StatusCode, String) {
+        let response = AdminServer::router(server.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn readyz_is_not_ready_while_draining() {
+        let mut server = test_server(RuntimeSettingsLocks::default()).await;
+        let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Arc::get_mut(&mut server).unwrap().draining_flag = Some(draining.clone());
+
+        assert_eq!(ready(&server).await, (StatusCode::OK, "ok".to_string()));
+        draining.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (status, body) = ready(&server).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains(r#""reason":"draining""#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn readyz_waits_for_catch_up_once_after_a_start() {
+        let mut server = test_server(RuntimeSettingsLocks::default()).await;
+        let caught_up = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let reported = caught_up.clone();
+        Arc::get_mut(&mut server).unwrap().startup_catch_up = Some(
+            crate::server::StartupCatchUp::new(
+                Arc::new(move || crate::server::CatchUpProgress {
+                    joined: true,
+                    followed: 3,
+                    caught_up: reported.load(std::sync::atomic::Ordering::Relaxed),
+                }),
+                None,
+            ),
+        );
+
+        let (status, body) = ready(&server).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains(r#""reason":"catching_up""#), "{body}");
+        assert!(body.contains(r#""caught_up":1"#) && body.contains(r#""followed":3"#), "{body}");
+
+        caught_up.store(3, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(ready(&server).await, (StatusCode::OK, "ok".to_string()));
+
+        // Passed once, it stays passed: a follower that falls behind later
+        // must not take a serving broker out of rotation.
+        caught_up.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(ready(&server).await, (StatusCode::OK, "ok".to_string()));
+    }
+
+    #[tokio::test]
+    async fn readyz_waits_until_the_node_has_joined() {
+        let mut server = test_server(RuntimeSettingsLocks::default()).await;
+        let joined = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reported = joined.clone();
+        Arc::get_mut(&mut server).unwrap().startup_catch_up = Some(
+            crate::server::StartupCatchUp::new(
+                // Nothing to follow, as an empty view reads before the
+                // cluster's state has arrived.
+                Arc::new(move || crate::server::CatchUpProgress {
+                    joined: reported.load(std::sync::atomic::Ordering::Relaxed),
+                    followed: 0,
+                    caught_up: 0,
+                }),
+                None,
+            ),
+        );
+
+        let (status, body) = ready(&server).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains(r#""reason":"joining""#), "{body}");
+
+        joined.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(ready(&server).await, (StatusCode::OK, "ok".to_string()));
+    }
+
+    #[tokio::test]
+    async fn readyz_stops_waiting_for_catch_up_at_the_timeout() {
+        let mut server = test_server(RuntimeSettingsLocks::default()).await;
+        Arc::get_mut(&mut server).unwrap().startup_catch_up = Some(
+            crate::server::StartupCatchUp::new(
+                Arc::new(|| crate::server::CatchUpProgress {
+                    joined: true,
+                    followed: 2,
+                    caught_up: 0,
+                }),
+                Some(std::time::Duration::ZERO),
+            ),
+        );
+
+        let (status, body) = ready(&server).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(r#""degraded":true"#), "{body}");
+        assert!(body.contains("catch_up_timed_out"), "{body}");
     }
 
     #[tokio::test]

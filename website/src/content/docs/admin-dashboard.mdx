@@ -443,8 +443,10 @@ changes affect quorum and availability.
 
 ## Health And Quarantine
 
-`/healthz` is a simple liveness check. `/readyz` reflects readiness, including
-whether any partition is quarantined after a failed recovery.
+`/healthz` is a simple liveness check. `/readyz` reflects readiness: whether
+the broker is draining, still catching up after a start, or holds a partition
+quarantined after a failed recovery. See
+[health endpoints](/deployment/monitoring/#health-endpoints).
 
 If a partition was quarantined because its log failed recovery verification, a
 banner appears across the dashboard. From the banner you can repair the affected
