@@ -65,6 +65,11 @@ permission that is missing.
 Replace the address with the broker's admin address, and `fbt_...` with the
 token. Without an admin login, leave the header out.
 
+The commands below are written for bash and zsh. In Windows PowerShell a line
+continues with a backtick in place of the backslash, and the double quotes
+inside a JSON argument need a backslash before each one. The dashboard's
+Agents page writes the commands for either.
+
 <Tabs syncKey="agent-client">
   <TabItem label="Claude Code">
 
@@ -100,6 +105,12 @@ in. The dashboard's Agents page also offers a one-click install link.
 
 ```sh
 code --add-mcp '{"name":"fibril","type":"http","url":"https://broker.example.com:8081/mcp","headers":{"Authorization":"Bearer fbt_..."}}'
+```
+
+In Windows PowerShell:
+
+```powershell
+code --add-mcp '{\"name\":\"fibril\",\"type\":\"http\",\"url\":\"https://broker.example.com:8081/mcp\",\"headers\":{\"Authorization\":\"Bearer fbt_...\"}}'
 ```
 
 Or in one workspace, in `.vscode/mcp.json`, which can prompt for the token

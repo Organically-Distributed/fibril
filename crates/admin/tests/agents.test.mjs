@@ -3,15 +3,17 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { AGENT_CLIENTS, agentAuthorization, agentStdio } = require('../admin-ui/js/agents.js');
+const { AGENT_CLIENTS, agentAuthorization, agentStdio, agentJsonArgument } = require('../admin-ui/js/agents.js');
 
 const url = 'https://broker.example:8081/mcp';
 const token = 'fbt_abc_secret';
 const setups = {
-  open: { url, auth: 'none', token: '', inline: false },
-  inline: { url, auth: 'bearer', token, inline: true },
-  variable: { url, auth: 'bearer', token, inline: false },
-  basic: { url, auth: 'basic', token: 'root:pw', inline: true },
+  open: { url, auth: 'none', token: '', inline: false, shell: 'posix' },
+  inline: { url, auth: 'bearer', token, inline: true, shell: 'posix' },
+  variable: { url, auth: 'bearer', token, inline: false, shell: 'posix' },
+  basic: { url, auth: 'basic', token: 'root:pw', inline: true, shell: 'posix' },
+  windows: { url, auth: 'bearer', token, inline: true, shell: 'powershell' },
+  windowsVariable: { url, auth: 'bearer', token, inline: false, shell: 'powershell' },
 };
 
 function codeOf(client, setup) {
@@ -64,6 +66,33 @@ test('the stdio bridge signs in by environment or by the admin login', () => {
   assert.deepEqual(agentStdio(setups.basic).args,
     ['--username', 'root', '--password', 'pw', 'mcp', '--url', url]);
   assert.equal(agentStdio(setups.open).env, undefined);
+});
+
+test('commands follow the shell they are for', () => {
+  const stepsOf = (id, setup) => AGENT_CLIENTS.find((client) => client.id === id).steps(setup);
+  const commands = (setup) => ['claude-code', 'gemini']
+    .map((id) => stepsOf(id, setup)[0].code)
+    .concat(stepsOf('other', setup)[2].code);
+
+  // A line continues with a backslash in bash and zsh and with a backtick
+  // in PowerShell, where a trailing backslash is just a character.
+  for (const code of commands(setups.inline)) {
+    assert.ok(code.includes(' \\\n') && !code.includes('`'), code);
+  }
+  for (const code of commands(setups.windows)) {
+    assert.ok(code.includes(' `\n') && !code.includes('\\\n'), code);
+  }
+
+  // The token's environment variable is read differently.
+  assert.ok(stepsOf('claude-code', setups.variable)[0].code.includes('Bearer $FIBRIL_TOKEN'));
+  assert.ok(stepsOf('claude-code', setups.windowsVariable)[0].code.includes('Bearer $env:FIBRIL_TOKEN'));
+
+  // PowerShell drops unescaped double quotes on the way to a program, so a
+  // JSON argument needs them escaped. This is the form VS Code 1.144 accepted.
+  assert.equal(agentJsonArgument({ a: 'b' }, setups.inline), `'{"a":"b"}'`);
+  assert.equal(agentJsonArgument({ a: 'b' }, setups.windows), `'{\\"a\\":\\"b\\"}'`);
+  assert.ok(stepsOf('vscode', setups.windows)[0].code.startsWith(`code --add-mcp '{\\"name\\":\\"fibril\\"`));
+  assert.ok(stepsOf('other', setups.windows)[2].code.startsWith('curl.exe '));
 });
 
 test('JSON snippets parse and the Cursor link decodes to its entry', () => {

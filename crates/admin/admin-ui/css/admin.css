@@ -3155,6 +3155,10 @@ html[data-theme="light"][data-flavor="carotene"] {
   gap: 12px;
 }
 
+.agent-shell {
+  margin-bottom: 10px;
+}
+
 .agent-tabs {
   display: flex;
   flex-wrap: wrap;

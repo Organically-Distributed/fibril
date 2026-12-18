@@ -95,6 +95,11 @@
     <h5><span class="agent-step">3</span> Connect</h5>
     <p>Pick the client and run what it shows.</p>
   </div>
+  <div class="agent-line agent-shell" role="group" aria-label="Terminal the commands are for">
+    <span class="queue-group-note">Commands for</span>
+    <button type="button" class="btn btn-sm" data-shell="posix" aria-pressed="false">macOS and Linux</button>
+    <button type="button" class="btn btn-sm" data-shell="powershell" aria-pressed="false">Windows PowerShell</button>
+  </div>
   <div class="agent-tabs" id="agent-tabs" role="tablist" aria-label="Agent client"></div>
   <div id="agent-panel" role="tabpanel"></div>
 </section>
@@ -124,6 +129,9 @@ const DIAGNOSTICS_ROLE = "diagnostics";
 const DIAGNOSTICS_RULES = ["view: **", "cluster.view", "settings.view"];
 
 let activeClient = AGENT_CLIENTS[0].id;
+// The shell the commands are written for. Quoting and line continuation
+// differ, so a command for one fails when pasted into the other.
+let shell = /win/i.test(navigator.platform || navigator.userAgent || "") ? "powershell" : "posix";
 // Whether the sign-in is a service token or the admin login.
 let scheme = "bearer";
 
@@ -134,6 +142,7 @@ function currentSetup() {
     auth: AUTH_ENABLED ? scheme : "none",
     token,
     inline: $("agent-inline").checked && token !== "",
+    shell,
   };
 }
 
@@ -145,6 +154,11 @@ function renderTabs() {
 }
 
 function renderPanel() {
+  for (const button of document.querySelectorAll("[data-shell]")) {
+    const on = button.dataset.shell === shell;
+    button.setAttribute("aria-pressed", String(on));
+    button.classList.toggle("btn-primary", on);
+  }
   const client = AGENT_CLIENTS.find((entry) => entry.id === activeClient);
   const steps = client.steps(currentSetup());
   $("agent-panel").innerHTML = steps.map((step, index) => {
@@ -322,6 +336,12 @@ $("agent-tabs").addEventListener("click", (event) => {
   renderTabs();
   renderPanel();
 });
+for (const button of document.querySelectorAll("[data-shell]")) {
+  button.addEventListener("click", () => {
+    shell = button.dataset.shell;
+    renderPanel();
+  });
+}
 $("agent-panel").addEventListener("click", (event) => {
   const button = event.target.closest("[data-copy]");
   if (button) copyText($(button.dataset.copy).textContent);

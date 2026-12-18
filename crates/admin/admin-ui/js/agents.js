@@ -8,9 +8,13 @@
 // A step is { text, code, link }. `text` is trusted markup written here.
 // `code` is shown verbatim and copied by its button.
 //
-// setup: { url, auth: "none" | "bearer" | "basic", token, inline }
+// setup: { url, auth: "none" | "bearer" | "basic", token, inline, shell }
 //   inline false leaves the token out of the commands, which then read it
 //   from the FIBRIL_TOKEN environment variable where the client can.
+//   shell is "posix" (bash, zsh) or "powershell". A command that is right in
+//   one is wrong in the other in three ways: how a line continues, how an
+//   environment variable is read, and whether the double quotes of a JSON
+//   argument reach the program. Each is handled by a helper below.
 
 const AGENT_TOKEN_VAR = "FIBRIL_TOKEN";
 
@@ -34,6 +38,23 @@ function agentAuthorization(setup, variable) {
 function agentHeaders(setup, variable) {
   const value = agentAuthorization(setup, variable);
   return value ? { Authorization: value } : undefined;
+}
+
+// Parts of one command, on continued lines.
+function agentCommand(parts, setup) {
+  return parts.join(setup.shell === "powershell" ? " `\n  " : " \\\n  ");
+}
+
+// A reference to the token's environment variable inside a command.
+function agentTokenRef(setup) {
+  return setup.shell === "powershell" ? `$env:${AGENT_TOKEN_VAR}` : `$${AGENT_TOKEN_VAR}`;
+}
+
+// A JSON value as one command argument. PowerShell strips unescaped double
+// quotes on the way to a program, which leaves the program with invalid JSON.
+function agentJsonArgument(value, setup) {
+  const json = JSON.stringify(value);
+  return `'${setup.shell === "powershell" ? json.replace(/"/g, '\\"') : json}'`;
 }
 
 function agentJson(value) {
@@ -63,12 +84,13 @@ const AGENT_CLIENTS = [
     id: "claude-code",
     label: "Claude Code",
     steps(setup) {
-      const header = agentAuthorization(setup, `$${AGENT_TOKEN_VAR}`);
-      const auth = header ? ` \\\n  --header "Authorization: ${header}"` : "";
+      const header = agentAuthorization(setup, agentTokenRef(setup));
+      const parts = [`claude mcp add --transport http fibril ${setup.url}`];
+      if (header) parts.push(`--header "Authorization: ${header}"`);
       return [
         {
           text: `Run in a terminal, in the project to add it to. Add <span class="mono">--scope user</span> to have it in every project.${agentTokenHint(setup)}`,
-          code: `claude mcp add --transport http fibril ${setup.url}${auth}`,
+          code: agentCommand(parts, setup),
         },
         { text: "Then ask it something, for example: what needs attention on the broker?" },
       ];
@@ -106,7 +128,7 @@ const AGENT_CLIENTS = [
       return [
         {
           text: "Run in a terminal. It adds the server to the user profile, for Copilot's agent mode.",
-          code: `code --add-mcp '${JSON.stringify(entry)}'`,
+          code: `code --add-mcp ${agentJsonArgument(entry, setup)}`,
         },
         {
           text: "Or open the install link and confirm in VS Code.",
@@ -141,12 +163,14 @@ const AGENT_CLIENTS = [
     id: "gemini",
     label: "Gemini CLI",
     steps(setup) {
-      const header = agentAuthorization(setup, `$${AGENT_TOKEN_VAR}`);
-      const auth = header ? ` \\\n  --header "Authorization: ${header}"` : "";
+      const header = agentAuthorization(setup, agentTokenRef(setup));
+      const parts = ["gemini mcp add --transport http"];
+      if (header) parts.push(`--header "Authorization: ${header}"`);
+      parts.push(`fibril ${setup.url}`);
       return [
         {
           text: `Run in a terminal. Add <span class="mono">--scope user</span> to have it in every project.${agentTokenHint(setup)}`,
-          code: `gemini mcp add --transport http${auth} \\\n  fibril ${setup.url}`,
+          code: agentCommand(parts, setup),
         },
       ];
     },
@@ -186,8 +210,12 @@ const AGENT_CLIENTS = [
       const entry = { type: "http", url: setup.url };
       const headers = agentHeaders(setup, "<token>");
       if (headers) entry.headers = headers;
-      const header = agentAuthorization(setup, `$${AGENT_TOKEN_VAR}`);
-      const curlAuth = header ? ` \\\n  -H "Authorization: ${header}"` : "";
+      const header = agentAuthorization(setup, agentTokenRef(setup));
+      // In Windows PowerShell 5 a bare `curl` is another command altogether.
+      const curl = [`${setup.shell === "powershell" ? "curl.exe" : "curl"} -s ${setup.url}`];
+      if (header) curl.push(`-H "Authorization: ${header}"`);
+      curl.push('-H "Content-Type: application/json"');
+      curl.push(`-d ${agentJsonArgument({ jsonrpc: "2.0", id: 1, method: "tools/list" }, setup)}`);
       return [
         {
           text: `A client that speaks MCP over Streamable HTTP needs the address${header ? " and one header" : ""}. Most accept this form.`,
@@ -199,7 +227,7 @@ const AGENT_CLIENTS = [
         },
         {
           text: "To check the endpoint by hand:",
-          code: `curl -s ${setup.url}${curlAuth} \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
+          code: agentCommand(curl, setup),
         },
       ];
     },
@@ -207,5 +235,5 @@ const AGENT_CLIENTS = [
 ];
 
 if (typeof module !== "undefined") {
-  module.exports = { AGENT_CLIENTS, agentAuthorization, agentStdio };
+  module.exports = { AGENT_CLIENTS, agentAuthorization, agentStdio, agentJsonArgument };
 }
