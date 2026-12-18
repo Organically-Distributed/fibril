@@ -58,6 +58,26 @@ header.header {
   word-break: break-word;
 }
 
+/* Where the screen has room, a table of up to three columns keeps its names
+   and headings whole: short code, marked by rehype-wrap-tables, stays on one
+   line, and a heading wraps between words only. A name or a heading cut
+   mid-word ("Severit / y") reads as a mistake. The column grows to fit and
+   the prose columns give way.
+
+   Narrow screens and tables with more columns keep the rule above. There a whole
+   name per column would push the table into sideways scrolling, which is
+   worse than a split. */
+@media (min-width: 72rem) {
+  .sl-markdown-content .table-wrap-roomy code.table-token {
+    white-space: nowrap;
+  }
+
+  .sl-markdown-content .table-wrap-roomy th {
+    overflow-wrap: normal;
+    word-break: normal;
+  }
+}
+
 /* A floor keeps dates and short words whole. On a phone a many-column table
    scrolls sideways at a readable width instead of splitting every word. */
 .sl-markdown-content .table-wrap-wide :is(th, td) {

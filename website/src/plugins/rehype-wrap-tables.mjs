@@ -16,6 +16,34 @@ function columnCount(table) {
   return first.children.filter((c) => c.type === "element" && (c.tagName === "th" || c.tagName === "td")).length;
 }
 
+// Tables with at most this many columns have room to keep names whole. With
+// more, whole names in several columns no longer fit the content column, and
+// the table would scroll sideways on a desktop screen.
+const ROOMY_COLUMNS = 3;
+
+// Code no longer than this stays on one line inside a roomy table. A name such as
+// `FibrilAttentionCritical` or `settings.view` is read as one word, and split
+// across lines it reads as two. Longer code, such as a path or a metric with
+// its labels, may still wrap so that it cannot force the table to scroll.
+const WHOLE_CODE_CHARS = 24;
+
+function textOf(node) {
+  if (node.type === "text") return node.value;
+  return (node.children ?? []).map(textOf).join("");
+}
+
+function keepShortCodeWhole(node) {
+  for (const child of node.children ?? []) {
+    if (child.type !== "element") continue;
+    if (child.tagName === "code" && textOf(child).length <= WHOLE_CODE_CHARS) {
+      const existing = child.properties?.className ?? [];
+      child.properties = { ...child.properties, className: [...existing, "table-token"] };
+    } else {
+      keepShortCodeWhole(child);
+    }
+  }
+}
+
 export default function rehypeWrapTables() {
   return (tree) => {
     const visit = (node) => {
@@ -24,8 +52,13 @@ export default function rehypeWrapTables() {
       for (let i = 0; i < children.length; i++) {
         const child = children[i];
         if (child.type === "element" && child.tagName === "table") {
+          const columns = columnCount(child);
           const classes = ["table-wrap"];
-          if (columnCount(child) >= WIDE_COLUMNS) classes.push("table-wrap-wide");
+          if (columns <= ROOMY_COLUMNS) {
+            keepShortCodeWhole(child);
+            classes.push("table-wrap-roomy");
+          }
+          if (columns >= WIDE_COLUMNS) classes.push("table-wrap-wide");
           children[i] = {
             type: "element",
             tagName: "div",
